@@ -1,5 +1,18 @@
 // ============================================================
-// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.0
+// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.1
+// ============================================================
+// Mudanças em relação à v4.0:
+//   - MAX_NOTICIAS_POR_FONTE: 8 → 3 (economiza RPD da IA)
+//   - Removido setTimeout(10000) entre chamadas de IA
+//   - Circuit breaker: para de chamar IA após 3 erros consecutivos
+//   - IA falhou → quarentena (painel_interno), não cai no keyword
+//   - IA confirmando categoria → operacionalReal = true
+//   - Pré-filtro regex antes da IA (Previsão do tempo, VÍDEO, Boletim)
+//   - Hard rule para infraestrutura (evita "futebol grave" → infra)
+//   - Transito em 2 camadas (acidente só com interdição OU PepsiCo)
+//   - Regra "morte em acidente" (só vale com PepsiCo ou interdição)
+//   - TERMOS_PEPSICO: exceção explícita para frota/funcionário/fábrica
+//   - Prompt da IA v2 com regras mais duras
 // ============================================================
 
 const { initializeApp, getApps } = require('firebase-admin/app');
@@ -14,19 +27,19 @@ const { Resend } = require('resend');
 
 const DIAS_PADRAO = 2;
 const SCORE_ALERTA = 70;
-const MAX_NOTICIAS_POR_FONTE = 8;
+const MAX_NOTICIAS_POR_FONTE = 3;   // era 8 — economiza RPD da IA
 
 // ------------------------------------------------------------
 // LIMIARES POR CATEGORIA
 // ------------------------------------------------------------
 const LIMIARES_POR_CATEGORIA = {
-  clima:          25,   // sobe fácil, é risco direto
+  clima:          25,
   policial:       30,
   transito:       25,
   greve:          35,
   infraestrutura: 30,
   abastecimento:  30,
-  geral:  999,
+  geral:          999,
   padrao:         40
 };
 
@@ -35,7 +48,7 @@ const FONTES_OFICIAIS = ['inmet', 'cemaden', 'defesa civil', 'defesa_civil', 'cr
 const LIMIAR_FONTE_OFICIAL = 15;
 const LIMIAR_PAINEL_INTERNO = 20;
 
-// Localidades do RJ (pra destaque de risco alto)
+// Localidades do RJ
 const LOCALIDADES_RJ = [
   'rio de janeiro', 'niterói', 'niteroi', 'duque de caxias',
   'nova iguaçu', 'nova iguacu', 'são gonçalo', 'sao goncalo',
@@ -50,6 +63,58 @@ const TERMOS_SEVERIDADE_CRITICA = [
   'evacuação', 'evacuacao', 'estado de emergência', 'estado de emergencia',
   'desastre', 'catástrofe', 'catastrofe'
 ];
+
+// ============================================================
+// PEPISCO — exceção explícita para acidentes/mortes
+// ============================================================
+// Regra do usuário: morte/acidente só é relevante se envolver
+// explicitamente PepsiCo (funcionário, frota, unidade, fábrica).
+
+const TERMOS_PEPSICO = [
+  'funcionário da pepsico', 'funcionario da pepsico',
+  'colaborador da pepsico', 'colaboradora da pepsico',
+  'motorista da pepsico', 'motorista pepsico',
+  'vendedor da pepsico', 'preposto da pepsico',
+  'promotor da pepsico', 'representante da pepsico',
+  'entregador da pepsico', 'ajudante da pepsico',
+  'equipe da pepsico',
+  'frota da pepsico', 'frota pepsico',
+  'caminhão da pepsico', 'caminhao da pepsico',
+  'carreta da pepsico', 'veículo da pepsico', 'veiculo da pepsico',
+  'caminhão pepsico', 'caminhao pepsico',
+  'unidade da pepsico', 'unidade pepsico',
+  'cd da pepsico', 'centro de distribuição da pepsico',
+  'centro de distribuicao da pepsico',
+  'fábrica da pepsico', 'fabrica da pepsico'
+];
+
+function ehPepsico(textoNormalizado) {
+  return TERMOS_PEPSICO.some(t => textoNormalizado.includes(normalizar(t)));
+}
+
+// ============================================================
+// PRÉ-FILTRO — descarta antes de chamar IA (economiza RPD)
+// ============================================================
+
+const PREFILTRO_DESCARTAR_REGEX = [
+  /^Previsão do tempo hoje para /i,
+  /^Previsao do tempo hoje para /i,
+  /^VÍDEOS?:/i,
+  /^Vídeo:/i,
+  /^Vídeos:/i,
+  /^Boletim\b/i,
+  /\bBoletim de Impactos\b/i,
+  /^Risco de Seca na Agricultura Familiar/i,
+  /^Monitoramento de Secas/i,
+  /^SITUAÇÃO ATUAL E PROJEÇÃO HIDROLÓGICA/i,
+  /^Situação Atual e Projeção Hidrológica/i,
+  /^MONITORAMENTO DE SECAS/i,
+  /^RISCO DE SECA/i
+];
+
+function deveDescartarAntesDeIA(titulo) {
+  return PREFILTRO_DESCARTAR_REGEX.some(re => re.test(titulo));
+}
 
 // ============================================================
 // RESEND
@@ -77,57 +142,56 @@ const PALAVRAS_BLOQUEIO = [
   'safra', 'soja', 'milho', 'trigo', 'café', 'cafe', 'plantio', 'colheita', 'agronegócio',
   'vacina', 'hospital', 'câncer', 'cancer', 'pandemia', 'covid',
   'viralizou', 'viraliza', 'internautas', 'curiosidade',
-  
-      // Protestos civis (não são greves de caminhoneiros)
-  'protesto', 'protestam', 'manifestantes', 'manifestação', 'manifestacao', 
+
+  // Protestos civis (não são greves de caminhoneiros)
+  'protesto', 'protestam', 'manifestantes', 'manifestação', 'manifestacao',
   'moradores bloqueiam', 'ato público', 'ato publico',
 
   // Eventos que JÁ ACABARAM / via liberada
-  'via foi liberada', 'pista foi liberada', 'trânsito liberado', 'transito liberado', 
+  'via foi liberada', 'pista foi liberada', 'trânsito liberado', 'transito liberado',
   'liberada às', 'liberada as', 'já foi liberada', 'ja foi liberada',
   'fim do bloqueio', 'normalizado', 'totalmente liberada',
-  
-     // Crimes que só mencionam trânsito de passagem (não é operacional)
-      'briga de trânsito', 'briga de transito',
-      'discussão de trânsito', 'discussao de transito',
-      'desentendimento no trânsito', 'desentendimento no transito',
-      'crime de trânsito', 'crime de transito',
-      'esfaqueado', 'esfaqueada', 'facada',
-      'agressão em via', 'agressao em via',
-      'briga em via', 'discussão em via', 'discussao em via',
-  
-   // Aviação civil (não operacional)
+
+  // Crimes que só mencionam trânsito de passagem (não é operacional)
+  'briga de trânsito', 'briga de transito',
+  'discussão de trânsito', 'discussao de transito',
+  'desentendimento no trânsito', 'desentendimento no transito',
+  'crime de trânsito', 'crime de transito',
+  'esfaqueado', 'esfaqueada', 'facada',
+  'agressão em via', 'agressao em via',
+  'briga em via', 'discussão em via', 'discussao em via',
+
+  // Aviação civil (não operacional)
   'queda de avião', 'queda de aviao',
   'acidente aéreo', 'acidente aereo',
   'avião', 'aviao', 'aeronave',
   'aeroporto', 'voos', 'voo',
   'companhia aérea', 'companhia aerea',
 
-    // Estatísticas e declarações
+  // Estatísticas e declarações
   'mortes nas estradas', 'mortes no trânsito', 'mortes no transito',
   'estatística', 'estatistica', 'levantamento', 'balanço', 'balanco',
   'disse que', 'afirmou que', 'declarou',
   'segundo dados', 'de acordo com dados',
-  
-    // Internacional (não afeta operação no Brasil)
+
+  // Internacional (não afeta operação no Brasil)
   'japão', 'japao', 'eua', 'irã', 'ira', 'flórida', 'florida', 'rússia', 'russia',
   'ucrânia', 'ucrania', 'israel', 'china',
-  
+
   // Aleatórios / Não operacionais
   'aves', 'pássaros', 'passaros', 'animais', 'enem', 'fórmula 1', 'formula 1', 'gp de',
   'racha', 'aposta', 'loteria', 'mega-sena', 'lotofácil', 'lotofacil',
- 'droga', 'drogas', 'entorpecente', 'maconha', 'cocaína', 'cocaina', 'cadeirinha',
-  
-   // Dicas, seguros e artigos irrelevantes
+  'droga', 'drogas', 'entorpecente', 'maconha', 'cocaína', 'cocaina', 'cadeirinha',
+
+  // Dicas, seguros e artigos irrelevantes
   'seguro cobre', 'regra dos', 'como trocar', 'dicas para', 'o que fazer se',
   'veja como', 'saiba como',
-  
+
   // Política / contratos (Não é risco operacional de rua)
   'contrato de r$', 'licitação', 'vereadores', 'prefeito assina',
-  
+
   // Consumo já ocorrido (se já estão sem, não ajuda prever)
   'já estão sem água', 'estão sem luz', 'há dias sem água', 'há dias sem luz'
-
 ];
 
 // ============================================================
@@ -146,59 +210,42 @@ const TERMOS_BAIXA_UTILIDADE = [
 ];
 
 // ============================================================
-// EVENTOS OPERACIONAIS (6 categorias + eventos naturais)
+// EVENTOS OPERACIONAIS
 // ============================================================
 
 const EVENTOS_OPERACIONAIS = {
 
-  // ----------------------------------------------------------
-  // CLIMA = eventos naturais em geral
-  // ----------------------------------------------------------
   clima: {
     palavras: [
-      // Chuvas
       'chuva forte', 'chuvas intensas', 'chuvas fortes',
       'temporal', 'tempestade', 'tempestade severa',
       'alagamento', 'alagamentos', 'alagou', 'alaga',
       'enchente', 'inundação', 'inundacao', 'transbordamento',
       'cheia do rio', 'cheia', 'nível do rio', 'nivel do rio',
       'rio subiu', 'rio transbordou', 'rio cheio',
-
-      // Deslizamentos / desabamentos
       'deslizamento', 'desmoronamento', 'desabamento',
       'queda de barreira', 'queda de encosta',
-
-      // Eventos extremos
       'vendaval', 'ventania', 'ciclone', 'tornado', 'furacão', 'furacao',
       'granizo', 'chuva de granizo',
       'ressaca', 'ressaca marítima', 'ressaca maritima',
-
-      // Temperatura
       'onda de calor', 'onda de frio', 'calor extremo', 'frio extremo',
       'geada', 'frente fria', 'frente quente',
-
-      // Outros eventos naturais
       'terremoto', 'tremor de terra', 'tsunami',
       'seca', 'estiagem', 'queimada', 'incêndio florestal', 'incendio florestal',
       'neblina densa', 'névoa densa', 'nevoa densa',
-
-      // Alertas oficiais
       'alerta meteorológico', 'alerta meteorologico',
       'alerta de chuva', 'alerta de tempestade',
       'aviso de tempestade', 'aviso de tempestades',
       'aviso meteorológico', 'aviso meteorologico',
       'defesa civil',
-
-      // Previsão (você pediu pra subir sempre)
       'previsão do tempo', 'previsao do tempo',
       'previsão para hoje', 'previsao para hoje'
     ],
     peso: 32
   },
-  
-    risco_abastecimento: {
+
+  risco_abastecimento: {
     palavras: [
-      // Água
       'risco de falta de água', 'risco de falta de agua',
       'risco de desabastecimento de água', 'risco de desabastecimento de agua',
       'pode faltar água', 'pode faltar agua',
@@ -212,16 +259,12 @@ const EVENTOS_OPERACIONAIS = {
       'ameaça de racionamento', 'ameaca de racionamento',
       'abastecimento em risco',
       'crise hídrica', 'crise hidrica',
-
-      // Energia
       'risco de apagão', 'risco de apagao',
       'risco de falta de energia',
       'pode faltar energia', 'pode faltar luz',
       'racionamento de energia',
       'bandeira vermelha', 'bandeira vermelha na conta de luz',
       'crise energética', 'crise energetica',
-
-      // Combustível
       'risco de falta de combustível', 'risco de falta de combustivel',
       'pode faltar combustível', 'pode faltar combustivel',
       'pode faltar diesel', 'pode faltar gasolina',
@@ -231,42 +274,30 @@ const EVENTOS_OPERACIONAIS = {
       'caminhoneiros ameaçam', 'caminhoneiros ameacam',
       'greve pode começar', 'greve prevista'
     ],
-    peso: 40   // peso alto — é alerta preventivo
+    peso: 40
   },
 
-  // ----------------------------------------------------------
-  // POLICIAL = risco operacional por violência/operações
-  // ----------------------------------------------------------
   policial: {
     palavras: [
-      // Roubo/furto de carga (operação direta)
       'roubo de carga', 'carga roubada', 'furto de carga',
       'assalto a caminhão', 'assalto a caminhao',
       'assalto a carreta', 'roubo de caminhão', 'roubo de caminhao',
       'roubo de carreta', 'desvio de carga', 'carga desviada',
-
-      // Crime organizado (risco imediato em comunidade)
       'facção', 'faccao', 'milícia', 'milicia',
       'pcc', 'comando vermelho', 'crime organizado',
       'guerra do tráfico', 'guerra do trafico',
       'domínio de comunidade', 'dominio de comunidade',
-    
-      // Operações que bloqueiam vias
       'operação policial', 'operacao policial',
       'operação da prf', 'operacao da prf',
       'blitz', 'barreira policial', 'perseguição', 'perseguicao',
       'confronto', 'tiroteio',
       'operação em comunidade', 'operacao em comunidade',
-
-      // Risco imediato em via
       'arrastão', 'arrastao', 'saque', 'saques',
       'depredação', 'depredacao',
       'ônibus queimado', 'onibus queimado',
       'veículo queimado', 'veiculo queimado',
       'carro queimado', 'caminhão queimado', 'caminhao queimado',
       'barricada', 'tumulto',
-
-      // Incidentes com impacto logístico
       'incêndio em galpão', 'incendio em galpao',
       'incêndio em depósito', 'incendio em deposito',
       'incêndio em caminhão', 'incendio em caminhao',
@@ -275,9 +306,8 @@ const EVENTOS_OPERACIONAIS = {
     peso: 30
   },
 
-   transito: {
+  transito: {
     palavras: [
-      // Interdições e bloqueios explícitos
       'interdição', 'interdicao', 'interditada', 'interditado',
       'bloqueio de pista', 'pista fechada', 'pista bloqueada',
       'faixa bloqueada', 'faixa interditada',
@@ -288,15 +318,11 @@ const EVENTOS_OPERACIONAIS = {
       'trânsito bloqueado', 'transito bloqueado',
       'trânsito interditado', 'transito interditado',
       'congestionamento intenso', 'congestionamento severo',
-
-      // Acidentes com contexto EXPLÍCITO de via
       'engavetamento',
       'acidente na rodovia', 'acidente na br',
       'acidente na avenida', 'acidente na pista',
       'acidente com caminhão', 'acidente com caminhao',
       'acidente com carreta', 'acidente com ônibus', 'acidente com onibus',
-
-      // Vias bloqueadas por veículo pesado
       'carreta tombou na', 'caminhão tombou na', 'caminhao tombou na',
       'carreta capotou na', 'caminhão capotou na', 'caminhao capotou na',
       'carreta bloqueia', 'caminhão bloqueia', 'caminhao bloqueia',
@@ -305,9 +331,8 @@ const EVENTOS_OPERACIONAIS = {
     peso: 30
   },
 
-   greve: {
+  greve: {
     palavras: [
-      // Greve em curso
       'greve', 'greve geral',
       'greve de caminhoneiros', 'greve dos caminhoneiros',
       'greve de funcionários', 'greve de funcionarios',
@@ -324,9 +349,7 @@ const EVENTOS_OPERACIONAIS = {
     ],
     peso: 30
   },
-  // ----------------------------------------------------------
-  // INFRAESTRUTURA = falhas estruturais
-  // ----------------------------------------------------------
+
   infraestrutura: {
     palavras: [
       'falta de energia', 'apagão', 'apagao',
@@ -342,9 +365,6 @@ const EVENTOS_OPERACIONAIS = {
     peso: 25
   },
 
-  // ----------------------------------------------------------
-  // ABASTECIMENTO = combustível
-  // ----------------------------------------------------------
   abastecimento: {
     palavras: [
       'falta de combustível', 'falta de combustivel',
@@ -471,10 +491,13 @@ const FONTES = [
   { nome: 'G1 - Rio de Janeiro', url: 'https://g1.globo.com/rss/g1/rj/rio-de-janeiro/', categoria: 'geral' },
   { nome: 'CNN Brasil', url: 'https://www.cnnbrasil.com.br/feed/', categoria: 'geral' },
   { nome: 'Agência Brasil', url: 'https://agenciabrasil.ebc.com.br/rss/geral/feed.xml', categoria: 'geral' },
+  // TODO: URL quebrada (ECONNRESET / timeout). Descobrir endpoint atual do INMET.
   { nome: 'INMET - Alertas', url: 'https://apiprevmet3.inmet.gov.br/avisos/rss', categoria: 'clima' },
+  // TODO: URL retornando arquivo de 2021. Corrigir para pegar boletins ativos.
   { nome: 'CEMADEN - Alertas', url: 'http://www.cemaden.gov.br/feed/', categoria: 'clima' },
   { nome: 'Portal do Trânsito', url: 'https://www.portaldotransito.com.br/feed/', categoria: 'transito' }
 ];
+
 // ============================================================
 // NORMALIZAÇÃO E UTILITÁRIOS
 // ============================================================
@@ -542,6 +565,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
   const texto = normalizar(`${titulo} ${resumo}`);
   let score = 0;
   const motivos = [];
+  let bloqueadoPorPalavraChave = false;
 
   // ==========================================================
   // 1. BLOQUEIO
@@ -549,14 +573,14 @@ function calcularRelevancia(titulo, resumo, fonte) {
   for (const bloqueio of PALAVRAS_BLOQUEIO) {
     if (texto.includes(normalizar(bloqueio))) {
       score -= 60;
+      bloqueadoPorPalavraChave = true;
       motivos.push(`bloqueio: ${bloqueio}`);
       break;
-      
     }
   }
 
-    // ==========================================================
-  // 2. ÂNCORAS — o "assunto real" da notícia
+  // ==========================================================
+  // 2. ÂNCORAS
   // ==========================================================
   const ancorasEncontradas = [];
   for (const [tema, config] of Object.entries(EVENTOS_OPERACIONAIS)) {
@@ -564,13 +588,12 @@ function calcularRelevancia(titulo, resumo, fonte) {
     if (palavrasQueBateram.length > 0) {
       ancorasEncontradas.push(tema);
       score += config.peso;
-      // Adiciona as 2 primeiras palavras no log pra debug
       motivos.push(`âncora: ${tema} (${palavrasQueBateram.slice(0, 2).join(', ')})`);
     }
   }
-  
+
   // ==========================================================
-  // 3. CONTEXTOS — onde/como (confirma operação real)
+  // 3. CONTEXTOS
   // ==========================================================
   const contextos = {
     via: [
@@ -622,38 +645,32 @@ function calcularRelevancia(titulo, resumo, fonte) {
     motivos.push(`rodovia: ${rodovia}`);
   }
 
-   // ==========================================================
+  // ==========================================================
   // 5. REGRA DE OPERACIONAL REAL
   // ==========================================================
   const temAncora = ancorasEncontradas.length > 0;
   const temLocalidadeOuRodovia = !!localidade || !!rodovia;
-
-  // Contexto REAL (não genérico)
-  const temContextoReal = 
-    contextosEncontrados.includes('via') || 
+  const temContextoReal =
+    contextosEncontrados.includes('via') ||
     contextosEncontrados.includes('impacto');
 
-  // Categorias que podem liberar SOZINHAS (mesmo sem via/impacto)
-  const categoriaCritica = 
+  const categoriaCritica =
     ancorasEncontradas.includes('clima') ||
     (ancorasEncontradas.includes('policial') && ehLocalidadeRJ(localidade));
 
   let operacionalReal = false;
 
   if (temAncora && temContextoReal) {
-    // Regra 1: âncora + via/impacto
     operacionalReal = true;
   } else if (temAncora && categoriaCritica) {
-    // Regra 2: clima OU policial no RJ
     operacionalReal = true;
   } else if (temAncora && temLocalidadeOuRodovia && ancorasEncontradas.length >= 2) {
-    // Regra 3: âncora + localidade/rodovia + 2+ âncoras
     operacionalReal = true;
   } else if (temAncora && !temContextoReal && !categoriaCritica) {
-    // Âncora sozinha sem contexto real → penaliza
     score -= 20;
     motivos.push('âncora sem contexto real');
   }
+
   // ==========================================================
   // 6. BAIXA UTILIDADE
   // ==========================================================
@@ -691,7 +708,8 @@ function calcularRelevancia(titulo, resumo, fonte) {
     rodovia,
     operacionalReal,
     baixaUtilidade,
-    motivos
+    motivos,
+    bloqueadoPorPalavraChave
   };
 }
 
@@ -701,7 +719,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
 
 function determinarCategoria(analise, texto) {
 
-  const t = normalizar(texto || '');
+  const t2 = (texto || '').toLowerCase();
 
   const pontos = {
     clima: 0,
@@ -718,31 +736,31 @@ function determinarCategoria(analise, texto) {
   // ----------------------------------------------------------
   analise.ancoras.forEach(ancora => {
     const peso = EVENTOS_OPERACIONAIS[ancora] ? EVENTOS_OPERACIONAIS[ancora].peso : 0;
-    if (ancora === 'clima')           pontos.clima += peso;
+    if (ancora === 'clima')                    pontos.clima += peso;
     if (ancora === 'policial' || ancora === 'seguranca') pontos.policial += peso;
-    if (ancora === 'transito')        pontos.transito += peso;
-    if (ancora === 'greve')           pontos.greve += peso;
-    if (ancora === 'infraestrutura')  pontos.infraestrutura += peso;
-    if (ancora === 'abastecimento')   pontos.abastecimento += peso;
+    if (ancora === 'transito')                 pontos.transito += peso;
+    if (ancora === 'greve')                    pontos.greve += peso;
+    if (ancora === 'infraestrutura')           pontos.infraestrutura += peso;
+    if (ancora === 'abastecimento')            pontos.abastecimento += peso;
+    // risco_abastecimento alimenta abastecimento (é alerta preventivo)
+    if (ancora === 'risco_abastecimento')      pontos.abastecimento += peso;
   });
-  // ==========================================================
-  // BÔNUS POR CONTEXTO REAL (cada categoria ganha o SEU bônus)
-  // ==========================================================
-  const t2 = (texto || '').toLowerCase();
 
-  // Clima ganha bônus se tiver termos climáticos reais
+  // ----------------------------------------------------------
+  // BÔNUS CLIMA / ABASTECIMENTO
+  // ----------------------------------------------------------
   if (['alagamento', 'alagamentos', 'enchente', 'inundacao', 'inundação',
        'chuva', 'temporal', 'tempestade', 'rio subiu', 'rio transbordou',
        'vazão', 'vazao', 'nível do rio', 'nivel do rio', 'cheia'].some(p => t2.includes(normalizar(p)))) {
     pontos.clima += 15;
   }
 
-  // Abastecimento ganha bônus forte (água/energia)
   if (['torneira', 'reservatório', 'reservatorio', 'abastecimento',
        'racionamento', 'sem água', 'sem agua', 'crise hídrica', 'crise hidrica',
        'apagão', 'apagao', 'sem luz', 'sem energia'].some(p => t2.includes(normalizar(p)))) {
     pontos.abastecimento += 25;
   }
+
   // ----------------------------------------------------------
   // 2. BÔNUS POR CONTEXTO
   // ----------------------------------------------------------
@@ -762,8 +780,7 @@ function determinarCategoria(analise, texto) {
   }
 
   // ==========================================================
-  // 3. REGRA DURA: categoria só confirma com EVIDÊNCIA REAL
-  // (aceita evento em curso OU previsão/risco)
+  // 3. HARD RULES — cada categoria só confirma com evidência real
   // ==========================================================
 
   // ---------------- CLIMA ----------------
@@ -793,24 +810,48 @@ function determinarCategoria(analise, texto) {
     pontos.clima = 0;
   }
 
-  // ---------------- TRÂNSITO ----------------
-  const transitoEmCurso = [
-    'interdição', 'interdicao', 'interditada', 'interditado',
+  // ---------------- TRANSIÇÃO (2 camadas) ----------------
+  // Camada 1: interdição explícita de via (qualquer forma)
+  const verboBloqueio = [
+    'interdição', 'interdicao', 'interditado', 'interditada',
+    'interditou', 'interdita',
+    'bloqueio', 'bloqueado', 'bloqueada', 'bloqueou', 'bloqueia',
+    'fechado', 'fechada', 'fechou', 'fecha'
+  ].some(t => t2.includes(normalizar(t)));
+
+  const termoVia = [
+    'via', 'rodovia', 'pista', 'avenida', 'rua', 'estrada',
+    'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
+  ].some(t => t2.includes(normalizar(t)));
+
+  const interditouVia = verboBloqueio && termoVia;
+
+  const transitoTier1 = [
+    'interdição total', 'interdição parcial',
+    'interdicao total', 'interdicao parcial',
+    'via interditada', 'rodovia interditada', 'pista interditada',
+    'avenida interditada', 'rua interditada',
+    'via bloqueada', 'rodovia bloqueada', 'pista bloqueada',
     'bloqueio de pista', 'pista fechada', 'pista bloqueada',
     'faixa bloqueada', 'faixa interditada',
-    'rodovia fechada', 'rodovia interditada',
-    'avenida fechada', 'avenida interditada',
-    'rua fechada', 'rua interditada',
+    'rodovia fechada', 'avenida fechada', 'rua fechada',
     'trânsito parado', 'transito parado',
     'trânsito bloqueado', 'transito bloqueado',
-    'congestionamento intenso', 'engavetamento',
+    'trânsito interditado', 'transito interditado',
+    'congestionamento intenso', 'congestionamento severo',
+    'engavetamento'
+  ].some(t => t2.includes(normalizar(t))) || interditouVia;
+
+  // Camada 2: acidente com veículo pesado — só conta com interdição OU PepsiCo
+  const transitoTier2 = [
     'acidente na rodovia', 'acidente na br',
     'acidente na avenida', 'acidente na pista',
     'acidente com caminhão', 'acidente com caminhao',
     'acidente com carreta', 'acidente com ônibus', 'acidente com onibus',
-    'carreta tombou na', 'caminhão tombou na', 'caminhao tombou na',
-    'carreta capotou na', 'caminhão capotou na', 'caminhao capotou na',
-    'carreta bloqueia', 'caminhão bloqueia', 'caminhao bloqueia'
+    'caminhão tombou', 'caminhao tombou',
+    'carreta tombou', 'caminhão capotou', 'caminhao capotou',
+    'carreta capotou', 'tombamento', 'capotamento',
+    'colisão', 'colisao'
   ].some(t => t2.includes(normalizar(t)));
 
   const transitoPrevisto = [
@@ -822,7 +863,31 @@ function determinarCategoria(analise, texto) {
     'bloqueio programado'
   ].some(t => t2.includes(normalizar(t)));
 
-  if (pontos.transito > 0 && !transitoEmCurso && !transitoPrevisto) {
+  const pepsicoEnvolvida = ehPepsico(t2);
+
+  // Válido se: PepsiCo (sempre) OU interdição explícita OU obra programada
+  const transitoValido = pepsicoEnvolvida || transitoTier1 || transitoPrevisto;
+
+  if (pontos.transito > 0 && !transitoValido) {
+    pontos.transito = 0;
+  }
+
+  // ---------------- MORTE EM ACIDENTE ----------------
+  // Morte em acidente sem PepsiCo = irrelevante (zera transito)
+  const morteEmAcidente = [
+    'morre em acidente', 'morreu em acidente',
+    'morte em acidente', 'mortes em acidente',
+    'morre após acidente', 'morreu após acidente',
+    'morre em colisão', 'morreu em colisão',
+    'morre em capotamento', 'morreu em capotamento',
+    'morre em tombamento', 'morreu em tombamento',
+    'morre em batida', 'morreu em batida',
+    'morre atropelado', 'morreu atropelado',
+    'vítima fatal', 'vitima fatal',
+    'vítimas fatais', 'vitimas fatais'
+  ].some(t => t2.includes(normalizar(t)));
+
+  if (morteEmAcidente && !pepsicoEnvolvida && !transitoTier1) {
     pontos.transito = 0;
   }
 
@@ -838,7 +903,7 @@ function determinarCategoria(analise, texto) {
     'caminhoneiros paralisam'
   ].some(t => t2.includes(normalizar(t)));
 
-   const grevePrevista = [
+  const grevePrevista = [
     'greve pode começar', 'greve pode comecar',
     'greve prevista', 'greve programada', 'aviso de greve',
     'ameaça de greve', 'ameaca de greve',
@@ -906,7 +971,27 @@ function determinarCategoria(analise, texto) {
     pontos.policial = 0;
   }
 
-   // ---------------- CLIMA SEM VIA VIRA PAINEL INTERNO ----------------
+  // ---------------- INFRAESTRUTURA ----------------
+  // BUG FIX v4.1: sem hard rule, qualquer notícia com "grave" no texto
+  // recebia +15 de severidade e virava "infraestrutura".
+  // Foi isso que publicou "Especialista vê Inter em cenário grave" como
+  // infraestrutura score 30.
+  const infraReal = [
+    'falta de energia', 'apagão', 'apagao',
+    'queda de energia', 'interrupção de energia', 'interrupcao de energia',
+    'queda de ponte', 'ponte interditada', 'ponte desabou',
+    'rompimento de barragem', 'barragem rompeu',
+    'explosão em', 'explosao em',
+    'vazamento de gás', 'vazamento de gas',
+    'vazamento de produto químico', 'vazamento de produto quimico',
+    'desabamento de estrutura', 'queda de torre', 'queda de poste'
+  ].some(t => t2.includes(normalizar(t)));
+
+  if (pontos.infraestrutura > 0 && !infraReal) {
+    pontos.infraestrutura = 0;
+  }
+
+  // ---------------- CLIMA SEM VIA VIRA PAINEL INTERNO ----------------
   const temViaReal = [
     'rodovia', 'avenida', 'rua', 'pista', 'estrada', 'via',
     'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
@@ -939,16 +1024,11 @@ function determinarCategoria(analise, texto) {
   }
   if (maior === 0) return 'geral';
 
-  // ==========================================================
-  // DESEMPATES — prioridades específicas
-  // ==========================================================
-
-  // Abastecimento vence se for o maior ou empatar
+  // Desempates
   if (pontos.abastecimento > 0 && pontos.abastecimento >= maior - 3) {
     return 'abastecimento';
   }
 
-  // Clima vence se for o maior ou empatar com transito/policial
   if (pontos.clima > 0 && pontos.clima >= maior - 3 &&
       pontos.clima >= pontos.transito - 3 && pontos.clima >= pontos.policial - 3) {
     return 'clima';
@@ -979,9 +1059,7 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
   const severidadeCritica = detectarSeveridadeCritica(texto, analise);
   const riscoAlto = (cat === 'policial' && ehLocalidadeRJ(analise.localidade));
 
-  // ==========================================================
-  // REGRA DE CONTEXTO: sem operacionalReal não sobe
-  // ==========================================================
+  // Regra de contexto: sem operacionalReal não sobe
   if (!analise.operacionalReal && !fonteOficial && !severidadeCritica && !riscoAlto) {
     if (analise.score >= LIMIAR_PAINEL_INTERNO) {
       return {
@@ -1034,7 +1112,7 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 4. Risco alto (policial RJ) mesmo com score baixo
+  // 4. Risco alto (policial RJ)
   if (riscoAlto && analise.score >= LIMIAR_EXCECAO_CRITICA) {
     return {
       status: 'publicar_atencao',
@@ -1074,7 +1152,7 @@ async function geocodificar(cidade) {
   try {
     const response = await axios.get('https://nominatim.openstreetmap.org/search', {
       params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
-      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.0' },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.1' },
       timeout: 10000
     });
     if (response.data && response.data.length > 0) {
@@ -1185,10 +1263,7 @@ async function enviarResumo(noticiasCriticas) {
 }
 
 // ============================================================
-// COLETA PRINCIPAL
-// ============================================================
-// ============================================================
-// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ)
+// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — PROMPT V2
 // ============================================================
 
 async function analisarNoticiaComIA(titulo, resumo) {
@@ -1197,28 +1272,82 @@ async function analisarNoticiaComIA(titulo, resumo) {
 
   try {
     const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
-      model: 'openai/gpt-oss-20b', // Modelo ativo e recomendado pela Groq
+      model: 'openai/gpt-oss-20b',
       messages: [
         {
           role: 'system',
-                  content: `Você é um analista de risco logístico da PepsiCo. Sua função é ler notícias e classificar se elas representam um RISCO FUTURO ou IMPACTO ATUAL para a operação, rotas e segurança dos funcionários.
+          content: `Você é um analista de risco logístico da PepsiCo. Classifica notícias por RISCO FUTURO ou IMPACTO ATUAL em rotas, entregas, CD/fábrica, frota e segurança de funcionários.
 
-          CATEGORIAS PERMITIDAS: clima, transito, greve, policial, infraestrutura, abastecimento, irrelevante.
+CATEGORIAS: clima, transito, greve, policial, infraestrutura, abastecimento, irrelevante.
 
-        REGRAS DE OURO (SIGA RIGOROSAMENTE):
-          1. "irrelevante" (Impacto 0): Futebol, política (corrupção, contratos, vereadores presos), celebridades, dicas de trânsito, artigos de seguro, e "como fazer". CRIMES ISOLADOS (homicídios, "homem morto a tiros", brigas, crimes domésticos). Acidentes com carros de passeio (sem caminhão). Reportagens mostrando que a água/luz JÁ acabou. E, CRUCIALMENTE: Notícias no PASSADO que terminam dizendo que a via foi liberada, que o trânsito já normalizou, ou protestos de moradores que já acabaram.
-          2. "clima": Foque em alertas de temporal, chuvas fortes, granizo e ventos. Previsão de sol/nublado é Impacto 0. Artigos de "como se proteger" são Impacto 0. Se o temporal já passou e a notícia é sobre estragos antigos, é Impacto 0.
-          3. "transito": Acidentes com CAMINHÕES/CARRETAS que AINDA estão bloqueando a via, ou bloqueio de vias (parcial ou total). Batidas simples de carros de passeio são Impacto 0.
-          4. "policial": FOCO EXCLUSIVO EM SEGURANÇA E CARGA. Roubo de carga, bloqueios de facções e, CRUCIALMENTE, operações policiais em favelas/comunidades (pois geram risco de confronto/tiroteio para os vendedores). Qualquer outro crime urbano ou prisão de político é "irrelevante".
-          5. "abastecimento" / "infraestrutura": SÓ classifique se for um AVISO/PREVISÃO de falta (ex: "risco de racionamento", "reservatório em nível crítico", "risco de apagão"). Se a notícia diz que os moradores já estão sem água/luz há dias, ou estão protestando por isso, é "irrelevante".
-          6. "greve": Qualquer menção a caminhoneiros, paralisação de transporte ou fábrica, mesmo que seja apenas uma AMEAÇA.
+REGRA DA PERGUNTA ÚNICA (aplica primeiro):
+"Essa notícia bloqueia, muda ou põe em risco concreto uma rota, entrega, unidade ou funcionário da PepsiCo nas próximas 72h?"
+- Se NÃO → categoria="irrelevante", impacto=0, PARE.
 
+REGRAS DE ACIDENTE (OBRIGATÓRIO):
+1. Acidente com caminhão/carreta/ônibus SÓ é "transito" se a notícia disser EXPLICITAMENTE que a via foi INTERDITADA ou BLOQUEADA (rodovia, avenida, pista, rua).
+   - "Caminhão tomba e interdita a Rodovia X" → transito, impacto 70-90
+   - "Caminhão com soro tomba na Rodovia X" (sem menção a interdição) → irrelevante, impacto 0
+   - "Carreta capota na BR-XXX" (sem interdição) → irrelevante, impacto 0
+   - "Acidente com caminhão deixa trânsito lento" → transito, impacto 40-60
+   - "Acidente com caminhão" (sem interdição nem lentidão) → irrelevante
+2. Acidente de carro de passeio SEM bloqueio de via → irrelevante, sempre.
 
-          Exemplos de IRRELEVANTE (Impacto 0): "Vereador preso", "Contrato de Wi-Fi cancelado", "Como trocar pneu", "Temporal: seguro cobre?", "Mãe mata filho".
-          Exemplos de RELEVANTE: "Carreta tomba na BR-381", "Risco de racionamento de água em SP", "Operação policial no Complexo do Alemão", "Greve de caminhoneiros ameaça entrega".
+REGRAS DE MORTE EM ACIDENTE (OBRIGATÓRIO):
+- Morte em acidente é SEMPRE "irrelevante", EXCETO se a notícia mencionar EXPLICITAMENTE:
+  * funcionário/colaborador/motorista/vendedor da PepsiCo
+  * veículo/caminhão/carreta da frota PepsiCo
+  * unidade/CD/fábrica da PepsiCo
+- Exemplos:
+  * "Motorista da PepsiCo morre em acidente na BR-XXX" → transito, impacto 85-100
+  * "Motociclista morre em acidente" → irrelevante
+  * "Caminhão da PepsiCo envolvido em colisão" → transito, impacto 80+
 
-          Responda APENAS com um objeto JSON válido:
-        {"categoria": "nome", "impacto": 0-100, "motivo": "explicação curta"}`
+REGRAS DE TRÂNSITO (além de acidentes):
+- "Via interditada", "rodovia fechada", "pista bloqueada" → transito, impacto 70+
+- "Obra na rodovia", "interdição programada" → transito, impacto 40-60
+- "Trânsito intenso", "fluxo lento" sem interdição → irrelevante
+
+REGRAS DE GREVE (crítico):
+- Greve/paralisação de CAMINHONEIROS, rodoviários, portuários, fábrica, transporte → greve, impacto 70+
+- Ameaça de greve, "pode começar", "assembleia decide" → greve, impacto 50-60
+- Greve JÁ ENCERRADA ("aceitam acordo", "greve acabou") → irrelevante
+
+REGRAS DE CLIMA:
+- Temporal, chuvas fortes, alagamento, deslizamento, granizo, vendaval → clima, impacto 70+
+- Alerta laranja/vermelho do INMET → clima, impacto 80+
+- "Previsão de chuva leve", "sol com nuvens" → irrelevante
+- Reportagem sobre estrago JÁ OCORRIDO (sem risco futuro) → irrelevante
+
+REGRAS DE POLICIAL:
+- Roubo de carga, facção/milícia, operação policial em comunidade, tiroteio com vítimas, ônibus/carro queimado, arrastão → policial, impacto 60-90
+- Crime isolado (homicídio doméstico, briga, assalto a pedestre), prisão de político → irrelevante
+
+REGRAS DE INFRAESTRUTURA:
+- Queda de energia em região industrial, apagão, ponte interditada, rompimento de barragem → infraestrutura, impacto 60+
+- "Nova estação de esgoto inaugurada" (evento positivo) → irrelevante
+
+REGRAS DE ABASTECIMENTO:
+- "Risco de racionamento", "reservatório em nível crítico", "risco de falta de combustível" → abastecimento, impacto 60+
+- "Moradores JÁ estão sem água/luz há dias" → irrelevante
+
+BLOQUEIO FORTE (irrelevante, impacto 0):
+- Futebol, política (deputado/senador/vereador), celebridade, moda, gastronomia, receita
+- Economia macro (dólar, bolsa, inflação), concursos
+- Previsão do tempo genérica (sol/nublado/chuva leve)
+- Artigos "como fazer", "dicas para", seguros
+- Crimes domésticos, feminicídios, brigas, discussões de trânsito
+
+IMPACTO (0-100):
+- 80-100: bloqueio total / greve ativa / risco direto confirmado
+- 60-79: interdição parcial / evento severo / previsão de risco alto
+- 40-59: risco confirmado / alerta oficial / obra programada
+- 20-39: relevância marginal
+- 0-19: irrelevante
+
+Responda APENAS JSON válido:
+{"categoria": "nome", "impacto": 0-100, "motivo": "frase curta citando rota/unidade/frota"}
+Se não conseguir, retorne: {"erro": "motivo"}`
         },
         {
           role: 'user',
@@ -1228,31 +1357,34 @@ async function analisarNoticiaComIA(titulo, resumo) {
       temperature: 0.1,
       response_format: { type: "json_object" }
     }, {
-      headers: { 
+      headers: {
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json'
       },
-      timeout: 10000 
+      timeout: 10000
     });
 
     let content = response.data.choices[0].message.content;
-    // Limpeza de segurança para remover formatação markdown que o modelo possa adicionar
     content = content.replace(/```json/g, '').replace(/```/g, '').trim();
-    
+
     return JSON.parse(content);
-    
+
   } catch (error) {
     console.log(`   ⚠️ Erro na IA: ${error.message}`);
     if (error.response && error.response.data) {
-       console.log(`   Detalhe: ${JSON.stringify(error.response.data)}`);
+      console.log(`   Detalhe: ${JSON.stringify(error.response.data)}`);
     }
-    return null; 
+    return null;
   }
 }
 
+// ============================================================
+// COLETA PRINCIPAL
+// ============================================================
+
 async function coletarNoticias() {
 
-  console.log('📡 Iniciando Monitor de Impactos v4.0...');
+  console.log('📡 Iniciando Monitor de Impactos v4.1...');
 
   if (getApps().length === 0) initializeApp();
   const db = getFirestore();
@@ -1260,6 +1392,12 @@ async function coletarNoticias() {
 
   let total = 0;
   const noticiasCriticas = [];
+
+  // Circuit breaker: para de chamar IA depois de N erros consecutivos.
+  // Evita amplificar rate limit e desperdiçar tempo de Actions.
+  let iaErrosConsecutivos = 0;
+  const MAX_IA_ERROS_CONSECUTIVOS = 3;
+  let iaCircuitAberto = false;
 
   for (const fonte of FONTES) {
     try {
@@ -1272,52 +1410,86 @@ async function coletarNoticias() {
         const link = item.link || '#';
         const dataPub = item.pubDate ? new Date(item.pubDate) : new Date();
 
-// ----------------------------------------------------------
-// FILTRO DE DATA: ignora notícias com mais de 2 dias
-// ----------------------------------------------------------
-const agora = new Date();
-const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
+        // ----------------------------------------------------------
+        // FILTRO DE DATA: ignora notícias com mais de 48h
+        // ----------------------------------------------------------
+        const agora = new Date();
+        const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
 
-if (idadeHoras > 48) {
-  console.log(`📰 ${titulo.slice(0, 70)}`);
-  console.log(`   ⏰ Antiga (${Math.round(idadeHoras)}h) — IGNORADA`);
-  continue;
-}
+        if (idadeHoras > 48) {
+          console.log(`📰 ${titulo.slice(0, 70)}`);
+          console.log(`   ⏰ Antiga (${Math.round(idadeHoras)}h) — IGNORADA`);
+          continue;
+        }
+
+        // ----------------------------------------------------------
+        // PRÉ-FILTRO: descarta antes da IA (economiza RPD)
+        // ----------------------------------------------------------
+        if (deveDescartarAntesDeIA(titulo)) {
+          console.log(`📰 ${titulo.slice(0, 70)}`);
+          console.log(`   ⏭️ Pré-filtro — não gasta IA`);
+          continue;
+        }
 
         console.log(`📰 ${titulo.slice(0, 70)}`);
 
-                const analise = calcularRelevancia(titulo, resumo, fonte.nome);
+        const analise = calcularRelevancia(titulo, resumo, fonte.nome);
         const textoCompleto = normalizar(`${titulo} ${resumo}`);
         let categoria = determinarCategoria(analise, textoCompleto);
         let scoreFinal = analise.score;
         let nivelFinal = analise.nivel;
+        let iaFalhou = false;
 
-              // Chama a IA se a notícia não foi bloqueada de cara (como futebol/política)
-        // O score menor que -50 significa que bateu em um bloqueio forte
-        if (analise.score > -50) {
-          const ia = await analisarNoticiaComIA(titulo, resumo);
-          
-          if (ia) {
-            categoria = ia.categoria;
-            scoreFinal = ia.impacto;
-            
-            // SE A IA DISSER QUE É IRRELEVANTE, ZERA A NOTA
-            if (categoria === 'irrelevante') {
-              scoreFinal = 0;
+        // ----------------------------------------------------------
+        // IA — só chama se não foi bloqueada por palavra-chave
+        // ----------------------------------------------------------
+        if (!analise.bloqueadoPorPalavraChave) {
+
+          if (iaCircuitAberto) {
+            iaFalhou = true;
+            console.log(`   ⚡ Circuit breaker aberto — pulando IA, quarentena`);
+          } else {
+            const ia = await analisarNoticiaComIA(titulo, resumo);
+
+            if (ia) {
+              iaErrosConsecutivos = 0;
+
+              categoria = ia.categoria;
+              scoreFinal = ia.categoria === 'irrelevante' ? 0 : ia.impacto;
+
+              // IA confirmando categoria → operacionalReal = true
+              // (corrige falso negativo de "caminhão pegou fogo" e "ponte restrita")
+              if (ia.categoria !== 'irrelevante' && ia.impacto >= 40) {
+                analise.operacionalReal = true;
+                analise.motivos.push(`operacionalReal: IA confirmou (${ia.categoria}/${ia.impacto})`);
+              }
+
+              // IA dizendo irrelevante → descarta sinais de keyword
+              if (ia.categoria === 'irrelevante') {
+                analise.operacionalReal = false;
+                analise.motivos.push('IA declarou irrelevante — sobrescreve keyword');
+              }
+
+              console.log(`   🤖 IA: Categoria=${categoria} | Impacto=${scoreFinal} (${ia.motivo})`);
+            } else {
+              iaErrosConsecutivos++;
+              iaFalhou = true;
+
+              if (iaErrosConsecutivos >= MAX_IA_ERROS_CONSECUTIVOS) {
+                iaCircuitAberto = true;
+                console.log(`   ⚡ Circuit breaker aberto após ${iaErrosConsecutivos} erros`);
+              }
+
+              console.log(`   ⚠️ IA falhou — quarentena (painel_interno)`);
             }
-            
-            console.log(`   🤖 IA: Categoria=${categoria} | Impacto=${scoreFinal} (${ia.motivo})`);
           }
-        
-          // 👇 ADICIONE ESTA PAUSA DE 10 SEGUNDOS AQUI 👇
-          await new Promise(resolve => setTimeout(resolve, 10000));
         }
 
         console.log(`   📊 Score Final: ${scoreFinal}/100`);
         console.log(`   🎯 Âncoras: ${analise.ancoras.join(', ') || '—'}`);
         console.log(`   🏷️ Categoria Final: ${categoria}`);
 
-        // Atualiza a análise com os dados da IA
+        // Atualiza análise com resultado da IA
         analise.score = scoreFinal;
         if (scoreFinal >= 85) nivelFinal = 'CRÍTICO';
         else if (scoreFinal >= 70) nivelFinal = 'ALTO';
@@ -1325,7 +1497,25 @@ if (idadeHoras > 48) {
         else nivelFinal = 'DESCARTAR';
         analise.nivel = nivelFinal;
 
-        const decisao = decidirPublicacao(textoCompleto, analise, categoria, fonte.nome);
+        // ----------------------------------------------------------
+        // DECISÃO
+        // ----------------------------------------------------------
+        let decisao;
+        if (iaFalhou) {
+          // IA falhou → quarentena, não publica nem descarta
+          decisao = {
+            status: 'painel_interno',
+            motivo: 'IA falhou (429/400/timeout) — quarentena para reprocessamento',
+            limiarUsado: 0,
+            severidadeCritica: false,
+            riscoAlto: false,
+            iaFalhou: true
+          };
+        } else {
+          decisao = decidirPublicacao(textoCompleto, analise, categoria, fonte.nome);
+          decisao.iaFalhou = false;
+        }
+
         console.log(`   🚦 ${decisao.status} — ${decisao.motivo}`);
 
         if (decisao.status === 'nao_publicar') {
@@ -1344,7 +1534,7 @@ if (idadeHoras > 48) {
           localizacao = await geocodificar(analise.localidade);
         }
 
-        // Detecta palavras-chave encontradas (pro compat do site)
+        // Detecta palavras-chave encontradas (compat com site)
         const palavrasEncontradas = [];
         for (const [tema, config] of Object.entries(EVENTOS_OPERACIONAIS)) {
           for (const p of config.palavras) {
@@ -1361,14 +1551,15 @@ if (idadeHoras > 48) {
           fonte: fonte.nome,
           categoria,
 
-          // ---- CAMPOS DE DECISÃO ----
+          // CAMPOS DE DECISÃO
           statusPublicacao: decisao.status,
           motivoPublicacao: decisao.motivo,
           limiarUsado: decisao.limiarUsado,
           severidadeCritica: decisao.severidadeCritica,
           riscoAlto: decisao.riscoAlto || false,
+          iaFalhou: decisao.iaFalhou || false,
 
-          // ---- SCORE E ANÁLISE ----
+          // SCORE E ANÁLISE
           score: analise.score,
           nivel: analise.nivel,
           ancoras: analise.ancoras,
@@ -1379,12 +1570,12 @@ if (idadeHoras > 48) {
           rodovia: analise.rodovia || null,
           localizacao,
 
-          // ---- COMPATIBILIDADE COM O SITE ----
+          // COMPATIBILIDADE COM O SITE
           lidaPor: [],
           reacoes: { '👍': 0, '⚠️': 0, '🔥': 0 },
           palavrasChaveEncontradas: palavrasEncontradas.length > 0 ? palavrasEncontradas : ['geral'],
 
-          // ---- DATAS ----
+          // DATAS
           dataPublicacao: dataPub,
           dataColeta: new Date(),
           dataExpiracao: calcularDataExpiracao(categoria, decisao.severidadeCritica)
@@ -1426,4 +1617,11 @@ coletarNoticias()
     process.exit(1);
   });
 
-module.exports = { coletarNoticias, calcularRelevancia, decidirPublicacao };
+module.exports = {
+  coletarNoticias,
+  calcularRelevancia,
+  determinarCategoria,
+  decidirPublicacao,
+  normalizar,
+  ehPepsico
+};
