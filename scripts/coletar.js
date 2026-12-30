@@ -2372,5 +2372,6 @@ module.exports = {
   normalizar,
   ehPepsico,
   validarHardRulesReaplicadas,
-  reprocessarQuarentena
+  reprocessarQuarentena,
+  calcularScoreFonteOficial
 };
