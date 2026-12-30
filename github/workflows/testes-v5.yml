@@ -1,0 +1,29 @@
+
+name: Testes v5.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  testes-filas:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Validar sintaxe
+        run: |
+          node --check scripts/v5/queue_contract.cjs
+          node --check scripts/v5/test_queue_contract.cjs
+
+      - name: Executar testes dos contratos
+        run: node scripts/v5/test_queue_contract.cjs
