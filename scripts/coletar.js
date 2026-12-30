@@ -1,21 +1,23 @@
 // ============================================================
-// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.4
+// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.5
 // ============================================================
-// Mudanças em relação à v4.3:
-//   - A3: bloqueios contextuais
-//         Termos como 'protesto', 'manifestantes', 'manifestação'
-//         não são mais bloqueio absoluto.
-//         Só bloqueiam se NÃO houver contexto operacional liberador
-//         (rodovia, BR-, caminhoneiros, greve, piquete, rodoviários,
-//         transportadoras, bloqueio de rodovia...)
-//   - Nova lista PALAVRAS_BLOQUEIO_CONTEXTUAL
-//   - Removido /^Boletim\b/ do pré-filtro (muito amplo — pode filtrar
-//     boletins operacionais). Mantido apenas \bBoletim de Impactos\b
-//     (padrão específico do CEMADEN antigo).
+// Mudanças em relação à v4.4:
+//   - A4: circuit breaker persistido em /metrics/{date}
+//         (antes era variável local, resetava a cada run)
+//         Circuit aberto = 3 erros consecutivos E último erro < 60min
+//         Auto-recuperação após 60min
+//   - A8: budget transacional + headers da Groq
+//         Reserva atômica antes de cada chamada IA
+//         Budget diário default = 80 (margem para 100 RPD)
+//         Headers x-ratelimit-remaining-requests capturados e persistidos
+//         Sem fallback "999" — header ausente vira null
+//   - analisarNoticiaComIA retorna { data, headers, status, error }
+//   - Helpers novos: reservarChamadaGroq, resolverChamadaGroq
+//   - reprocessarQuarentena compartilha budget com coleta
 // ============================================================
 
 const { initializeApp, getApps } = require('firebase-admin/app');
-const { getFirestore } = require('firebase-admin/firestore');
+const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const Parser = require('rss-parser');
 const axios = require('axios');
 const { Resend } = require('resend');
@@ -27,6 +29,7 @@ const { Resend } = require('resend');
 const DIAS_PADRAO = 2;
 const SCORE_ALERTA = 70;
 const MAX_NOTICIAS_POR_FONTE = 3;
+const GROQ_BUDGET_DIARIO = 80;   // margem para 100 RPD (free tier)
 
 // ------------------------------------------------------------
 // LIMIARES POR CATEGORIA
@@ -47,7 +50,7 @@ const FONTES_OFICIAIS = ['inmet', 'cemaden', 'defesa civil', 'defesa_civil', 'cr
 const LIMIAR_FONTE_OFICIAL = 15;
 const LIMIAR_PAINEL_INTERNO = 20;
 
-// Localidades do RJ (pra destaque de risco alto)
+// Localidades do RJ
 const LOCALIDADES_RJ = [
   'rio de janeiro', 'niterói', 'niteroi', 'duque de caxias',
   'nova iguaçu', 'nova iguacu', 'são gonçalo', 'sao goncalo',
@@ -90,10 +93,9 @@ function ehPepsico(textoNormalizado) {
 }
 
 // ============================================================
-// PRÉ-FILTRO — descarta antes de chamar IA (economiza RPD)
+// PRÉ-FILTRO — descarta antes de chamar IA
 // ============================================================
-// A3: removido /^Boletim\b/i (muito amplo). Mantido só o padrão
-// específico do CEMADEN antigo.
+
 const PREFILTRO_DESCARTAR_REGEX = [
   /^Previsão do tempo hoje para /i,
   /^Previsao do tempo hoje para /i,
@@ -127,9 +129,7 @@ const EMAIL_DESTINATARIOS = ['rapzxyok2019@gmail.com'];
 // ============================================================
 // PALAVRAS DE BLOQUEIO — ABSOLUTO
 // ============================================================
-// Bloqueio sempre. Não há contexto que libere.
-// A3: removidos os 8 termos de protesto/manifestação (foram para
-// PALAVRAS_BLOQUEIO_CONTEXTUAL — só bloqueiam sem contexto liberador).
+
 const PALAVRAS_BLOQUEIO = [
   'eleição', 'eleicoes', 'eleições', 'votação', 'votacao', 'partido político', 'partido politico',
   'deputado', 'senador', 'vereador', 'ministro', 'governador',
@@ -142,12 +142,10 @@ const PALAVRAS_BLOQUEIO = [
   'vacina', 'hospital', 'câncer', 'cancer', 'pandemia', 'covid',
   'viralizou', 'viraliza', 'internautas', 'curiosidade',
 
-  // Eventos que JÁ ACABARAM / via liberada
   'via foi liberada', 'pista foi liberada', 'trânsito liberado', 'transito liberado',
   'liberada às', 'liberada as', 'já foi liberada', 'ja foi liberada',
   'fim do bloqueio', 'normalizado', 'totalmente liberada',
 
-  // Crimes que só mencionam trânsito de passagem (não é operacional)
   'briga de trânsito', 'briga de transito',
   'discussão de trânsito', 'discussao de transito',
   'desentendimento no trânsito', 'desentendimento no transito',
@@ -156,45 +154,36 @@ const PALAVRAS_BLOQUEIO = [
   'agressão em via', 'agressao em via',
   'briga em via', 'discussão em via', 'discussao em via',
 
-  // Aviação civil (não operacional)
   'queda de avião', 'queda de aviao',
   'acidente aéreo', 'acidente aereo',
   'avião', 'aviao', 'aeronave',
   'aeroporto', 'voos', 'voo',
   'companhia aérea', 'companhia aerea',
 
-  // Estatísticas e declarações
   'mortes nas estradas', 'mortes no trânsito', 'mortes no transito',
   'estatística', 'estatistica', 'levantamento', 'balanço', 'balanco',
   'disse que', 'afirmou que', 'declarou',
   'segundo dados', 'de acordo com dados',
 
-  // Internacional (não afeta operação no Brasil)
   'japão', 'japao', 'eua', 'irã', 'ira', 'flórida', 'florida', 'rússia', 'russia',
   'ucrânia', 'ucrania', 'israel', 'china',
 
-  // Aleatórios / Não operacionais
   'aves', 'pássaros', 'passaros', 'animais', 'enem', 'fórmula 1', 'formula 1', 'gp de',
   'racha', 'aposta', 'loteria', 'mega-sena', 'lotofácil', 'lotofacil',
   'droga', 'drogas', 'entorpecente', 'maconha', 'cocaína', 'cocaina', 'cadeirinha',
 
-  // Dicas, seguros e artigos irrelevantes
   'seguro cobre', 'regra dos', 'como trocar', 'dicas para', 'o que fazer se',
   'veja como', 'saiba como',
 
-  // Política / contratos (Não é risco operacional de rua)
   'contrato de r$', 'licitação', 'vereadores', 'prefeito assina',
 
-  // Consumo já ocorrido (se já estão sem, não ajuda prever)
   'já estão sem água', 'estão sem luz', 'há dias sem água', 'há dias sem luz'
 ];
 
 // ============================================================
 // PALAVRAS DE BLOQUEIO — CONTEXTUAL (A3)
 // ============================================================
-// Só bloqueia se NÃO houver contexto operacional liberador.
-// Ex: "protesto de caminhoneiros na BR-101" → liberado, IA decide.
-//     "protesto contra prefeito" → bloqueado.
+
 const PALAVRAS_BLOQUEIO_CONTEXTUAL = [
   {
     termo: 'protesto',
@@ -651,9 +640,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
   const motivos = [];
   let bloqueadoPorPalavraChave = false;
 
-  // ==========================================================
   // 1. BLOQUEIO ABSOLUTO
-  // ==========================================================
   for (const bloqueio of PALAVRAS_BLOQUEIO) {
     if (texto.includes(normalizar(bloqueio))) {
       score -= 60;
@@ -663,12 +650,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // ==========================================================
   // 1b. BLOQUEIO CONTEXTUAL (A3)
-  // ==========================================================
-  // Só bloqueia se NÃO houver contexto operacional liberador.
-  // Se liberar (ex: "protesto de caminhoneiros na BR-101"),
-  // deixa a IA decidir.
   if (!bloqueadoPorPalavraChave) {
     for (const item of PALAVRAS_BLOQUEIO_CONTEXTUAL) {
       if (texto.includes(normalizar(item.termo))) {
@@ -685,9 +667,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // ==========================================================
   // 2. ÂNCORAS
-  // ==========================================================
   const ancorasEncontradas = [];
   for (const [tema, config] of Object.entries(EVENTOS_OPERACIONAIS)) {
     const palavrasQueBateram = config.palavras.filter(p => texto.includes(normalizar(p)));
@@ -698,9 +678,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // ==========================================================
   // 3. CONTEXTOS
-  // ==========================================================
   const contextos = {
     via: [
       'rodovia', 'avenida', 'rua', 'pista', 'estrada',
@@ -736,9 +714,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // ==========================================================
   // 4. LOCALIDADE E RODOVIA
-  // ==========================================================
   const localidade = detectarLocalidade(titulo, resumo);
   if (localidade) {
     score += 15;
@@ -751,9 +727,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
     motivos.push(`rodovia: ${rodovia}`);
   }
 
-  // ==========================================================
   // 5. REGRA DE OPERACIONAL REAL
-  // ==========================================================
   const temAncora = ancorasEncontradas.length > 0;
   const temLocalidadeOuRodovia = !!localidade || !!rodovia;
   const temContextoReal =
@@ -777,27 +751,21 @@ function calcularRelevancia(titulo, resumo, fonte) {
     motivos.push('âncora sem contexto real');
   }
 
-  // ==========================================================
   // 6. BAIXA UTILIDADE
-  // ==========================================================
   const baixaUtilidade = detectarBaixaUtilidade(texto);
   if (baixaUtilidade.length > 0) {
     score -= 5 * baixaUtilidade.length;
     motivos.push(`conteúdo secundário: ${baixaUtilidade.join(', ')}`);
   }
 
-  // ==========================================================
   // 7. FONTE ESPECIALIZADA
-  // ==========================================================
   const fonteNormalizada = normalizar(fonte);
   if (fonteNormalizada.includes('seguranca') || fonteNormalizada.includes('policia')) {
     score += 10;
     motivos.push('fonte especializada');
   }
 
-  // ==========================================================
   // 8. LIMITAR + NÍVEL
-  // ==========================================================
   score = Math.max(0, Math.min(100, score));
 
   let nivel = 'DESCARTAR';
@@ -837,9 +805,7 @@ function determinarCategoria(analise, texto) {
     risco_abastecimento: 0
   };
 
-  // ----------------------------------------------------------
   // 1. PESO POR ÂNCORA
-  // ----------------------------------------------------------
   analise.ancoras.forEach(ancora => {
     const peso = EVENTOS_OPERACIONAIS[ancora] ? EVENTOS_OPERACIONAIS[ancora].peso : 0;
     if (ancora === 'clima')                    pontos.clima += peso;
@@ -851,9 +817,7 @@ function determinarCategoria(analise, texto) {
     if (ancora === 'risco_abastecimento')      pontos.abastecimento += peso;
   });
 
-  // ----------------------------------------------------------
   // BÔNUS CLIMA / ABASTECIMENTO
-  // ----------------------------------------------------------
   if (['alagamento', 'alagamentos', 'enchente', 'inundacao', 'inundação',
        'chuva', 'temporal', 'tempestade', 'rio subiu', 'rio transbordou',
        'vazão', 'vazao', 'nível do rio', 'nivel do rio', 'cheia'].some(p => t2.includes(normalizar(p)))) {
@@ -866,9 +830,7 @@ function determinarCategoria(analise, texto) {
     pontos.abastecimento += 25;
   }
 
-  // ----------------------------------------------------------
   // 2. BÔNUS POR CONTEXTO
-  // ----------------------------------------------------------
   const ctx = analise.contextos || [];
   if (ctx.includes('via')) {
     pontos.transito += 20;
@@ -884,11 +846,9 @@ function determinarCategoria(analise, texto) {
     for (const c in pontos) if (pontos[c] === maior) pontos[c] += 15;
   }
 
-  // ==========================================================
-  // 3. HARD RULES — cada categoria só confirma com evidência real
-  // ==========================================================
+  // 3. HARD RULES
 
-  // ---------------- CLIMA ----------------
+  // CLIMA
   const climaEmCurso = [
     'chuva forte', 'temporal', 'tempestade', 'vendaval',
     'alagamento em', 'alagou em', 'enchente em', 'inundacao em', 'inundação em',
@@ -915,7 +875,7 @@ function determinarCategoria(analise, texto) {
     pontos.clima = 0;
   }
 
-  // ---------------- TRANSIÇÃO (2 camadas) ----------------
+  // TRANSIÇÃO (2 camadas)
   const verboBloqueio = [
     'interdição', 'interdicao', 'interditado', 'interditada',
     'interditou', 'interdita',
@@ -946,17 +906,6 @@ function determinarCategoria(analise, texto) {
     'engavetamento'
   ].some(t => t2.includes(normalizar(t))) || interditouVia;
 
-  const transitoTier2 = [
-    'acidente na rodovia', 'acidente na br',
-    'acidente na avenida', 'acidente na pista',
-    'acidente com caminhão', 'acidente com caminhao',
-    'acidente com carreta', 'acidente com ônibus', 'acidente com onibus',
-    'caminhão tombou', 'caminhao tombou',
-    'carreta tombou', 'caminhão capotou', 'caminhao capotou',
-    'carreta capotou', 'tombamento', 'capotamento',
-    'colisão', 'colisao'
-  ].some(t => t2.includes(normalizar(t)));
-
   const transitoPrevisto = [
     'rodovia será interditada', 'rodovia sera interditada',
     'avenida será interditada', 'avenida sera interditada',
@@ -974,7 +923,7 @@ function determinarCategoria(analise, texto) {
     pontos.transito = 0;
   }
 
-  // ---------------- MORTE EM ACIDENTE ----------------
+  // MORTE EM ACIDENTE
   const morteEmAcidente = [
     'morre em acidente', 'morreu em acidente',
     'morte em acidente', 'mortes em acidente',
@@ -992,7 +941,7 @@ function determinarCategoria(analise, texto) {
     pontos.transito = 0;
   }
 
-  // ---------------- GREVE ----------------
+  // GREVE
   const greveEmCurso = [
     'greve em andamento', 'greve começou', 'greve comecou',
     'greve geral', 'greve de caminhoneiros', 'greve dos caminhoneiros',
@@ -1023,7 +972,7 @@ function determinarCategoria(analise, texto) {
     pontos.greve = 0;
   }
 
-  // ---------------- ABASTECIMENTO ----------------
+  // ABASTECIMENTO
   const abastecimentoEmCurso = [
     'falta de combustível', 'falta de combustivel',
     'falta de água', 'falta de agua',
@@ -1052,7 +1001,7 @@ function determinarCategoria(analise, texto) {
     pontos.abastecimento = 0;
   }
 
-  // ---------------- POLICIAL ----------------
+  // POLICIAL
   const policialReal = [
     'roubo de carga', 'carga roubada', 'furto de carga',
     'assalto a caminhão', 'assalto a caminhao',
@@ -1072,7 +1021,7 @@ function determinarCategoria(analise, texto) {
     pontos.policial = 0;
   }
 
-  // ---------------- INFRAESTRUTURA ----------------
+  // INFRAESTRUTURA
   const infraReal = [
     'falta de energia', 'apagão', 'apagao',
     'queda de energia', 'interrupção de energia', 'interrupcao de energia',
@@ -1088,7 +1037,7 @@ function determinarCategoria(analise, texto) {
     pontos.infraestrutura = 0;
   }
 
-  // ---------------- CLIMA SEM VIA VIRA PAINEL INTERNO ----------------
+  // CLIMA SEM VIA VIRA PAINEL INTERNO
   const temViaReal = [
     'rodovia', 'avenida', 'rua', 'pista', 'estrada', 'via',
     'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
@@ -1102,15 +1051,10 @@ function determinarCategoria(analise, texto) {
     pontos.clima = 0;
   }
 
-  // ---------------- SE NADA CONFIRMOU, VAI PRA 'GERAL' ----------------
   const temAlgumaCategoria = Object.values(pontos).some(p => p > 0);
-  if (!temAlgumaCategoria) {
-    return 'geral';
-  }
+  if (!temAlgumaCategoria) return 'geral';
 
-  // ----------------------------------------------------------
   // 4. ESCOLHE VENCEDOR
-  // ----------------------------------------------------------
   let melhor = 'geral';
   let maior = 0;
   for (const cat in pontos) {
@@ -1121,7 +1065,6 @@ function determinarCategoria(analise, texto) {
   }
   if (maior === 0) return 'geral';
 
-  // Desempates
   if (pontos.abastecimento > 0 && pontos.abastecimento >= maior - 3) {
     return 'abastecimento';
   }
@@ -1147,7 +1090,7 @@ function detectarSeveridadeCritica(texto, analise) {
 // ============================================================
 // A1 — HARD RULES REAPLICADAS DEPOIS DA IA
 // ============================================================
-// Garante que a IA não sobrescreva restrições determinísticas.
+
 function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
   const cat = (categoriaIA || '').toLowerCase();
   const tem = (arr) => arr.some(t => t2.includes(normalizar(t)));
@@ -1156,7 +1099,7 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ---------------- CLIMA ----------------
+  // CLIMA
   if (cat === 'clima') {
     const climaEmCurso = tem([
       'chuva forte', 'temporal', 'tempestade', 'vendaval',
@@ -1198,7 +1141,7 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ---------------- TRANSIÇÃO ----------------
+  // TRANSIÇÃO
   if (cat === 'transito') {
     const verboBloqueio = tem([
       'interdição', 'interdicao', 'interditado', 'interditada',
@@ -1265,7 +1208,7 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ---------------- GREVE ----------------
+  // GREVE
   if (cat === 'greve') {
     const greveEmCurso = tem([
       'greve em andamento', 'greve começou', 'greve comecou',
@@ -1299,7 +1242,7 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ---------------- ABASTECIMENTO ----------------
+  // ABASTECIMENTO
   if (cat === 'abastecimento') {
     const abastecimentoEmCurso = tem([
       'falta de combustível', 'falta de combustivel',
@@ -1331,7 +1274,7 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ---------------- POLICIAL ----------------
+  // POLICIAL
   if (cat === 'policial') {
     const policialReal = tem([
       'roubo de carga', 'carga roubada', 'furto de carga',
@@ -1354,7 +1297,7 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ---------------- INFRAESTRUTURA ----------------
+  // INFRAESTRUTURA
   if (cat === 'infraestrutura') {
     const infraReal = tem([
       'falta de energia', 'apagão', 'apagao',
@@ -1388,7 +1331,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
   const severidadeCritica = detectarSeveridadeCritica(texto, analise);
   const riscoAlto = (cat === 'policial' && ehLocalidadeRJ(analise.localidade));
 
-  // Regra de contexto: sem operacionalReal não sobe
   if (!analise.operacionalReal && !fonteOficial && !severidadeCritica && !riscoAlto) {
     if (analise.score >= LIMIAR_PAINEL_INTERNO) {
       return {
@@ -1408,7 +1350,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 1. Regra normal
   if (analise.score >= limiar) {
     return {
       status: 'publicar',
@@ -1419,7 +1360,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 2. Exceção para evento crítico
   if (severidadeCritica && analise.score >= LIMIAR_EXCECAO_CRITICA) {
     return {
       status: 'publicar_atencao',
@@ -1430,7 +1370,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 3. Fonte oficial
   if (fonteOficial && analise.score >= LIMIAR_FONTE_OFICIAL) {
     return {
       status: 'publicar_atencao',
@@ -1441,7 +1380,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 4. Risco alto (policial RJ)
   if (riscoAlto && analise.score >= LIMIAR_EXCECAO_CRITICA) {
     return {
       status: 'publicar_atencao',
@@ -1452,7 +1390,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 5. Painel interno
   if (analise.score >= LIMIAR_PAINEL_INTERNO) {
     return {
       status: 'painel_interno',
@@ -1463,7 +1400,6 @@ function decidirPublicacao(texto, analise, categoria, fonte) {
     };
   }
 
-  // 6. Não publicar
   return {
     status: 'nao_publicar',
     motivo: `Score ${analise.score} abaixo de todos os limiares.`,
@@ -1481,7 +1417,7 @@ async function geocodificar(cidade) {
   try {
     const response = await axios.get('https://nominatim.openstreetmap.org/search', {
       params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
-      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.4' },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.5' },
       timeout: 10000
     });
     if (response.data && response.data.length > 0) {
@@ -1592,12 +1528,117 @@ async function enviarResumo(noticiasCriticas) {
 }
 
 // ============================================================
-// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — PROMPT V2
+// A8 — RESERVA TRANSACIONAL DE CHAMADA GROQ
 // ============================================================
+// Reserva uma chamada antes de chamar a IA. Previne que runs
+// concorrentes estourem a cota juntos.
+async function reservarChamadaGroq(db, hoje, budget) {
+  const ref = db.collection('metrics').doc(hoje);
+  let reservado = false;
+  let motivo = null;
 
+  try {
+    await db.runTransaction(async (tx) => {
+      const doc = await tx.get(ref);
+      const d = doc.exists ? doc.data() : {};
+      const callsTotal = d.groq_callsTotal || 0;
+      const erros = d.groq_errosConsecutivos || 0;
+      const ultimoErro = d.groq_ultimoErroEm?.toDate?.() || null;
+      const remaining = d.groq_remainingAtLastCall;
+
+      // Guard 1: budget diário
+      if (callsTotal >= budget) {
+        motivo = 'budget_diario_atingido';
+        return;
+      }
+
+      // Guard 2: circuit breaker (3 erros consecutivos + < 60min desde último)
+      if (erros >= 3 && ultimoErro) {
+        const diffMin = (new Date() - ultimoErro) / (1000 * 60);
+        if (diffMin < 60) {
+          motivo = 'circuit_breaker_aberto';
+          return;
+        }
+      }
+
+      // Guard 3: header remaining < 10
+      if (remaining !== null && remaining !== undefined && remaining < 10) {
+        motivo = 'quota_header_baixa';
+        return;
+      }
+
+      // Reserva atômica
+      tx.set(ref, {
+        groq_callsTotal: FieldValue.increment(1),
+        groq_reservasAbertas: FieldValue.increment(1),
+        groq_lastReservaAt: new Date()
+      }, { merge: true });
+
+      reservado = true;
+    });
+  } catch (err) {
+    console.log(`   ⚠️ Erro na reserva Groq: ${err.message}`);
+    return { reservado: false, motivo: 'erro_transacao' };
+  }
+
+  return { reservado, motivo };
+}
+
+// Resolve a reserva (sucesso ou falha) e atualiza estado persistido
+async function resolverChamadaGroq(db, hoje, sucesso, headers, status) {
+  const ref = db.collection('metrics').doc(hoje);
+
+  const update = {
+    groq_reservasAbertas: FieldValue.increment(-1),
+    groq_lastResolvedAt: new Date()
+  };
+
+  if (sucesso) {
+    update.groq_callsSuccess = FieldValue.increment(1);
+    update.groq_errosConsecutivos = 0;
+    update.groq_ultimoErroEm = null;
+  } else {
+    update.groq_callsError = FieldValue.increment(1);
+    update.groq_errosConsecutivos = FieldValue.increment(1);
+    update.groq_ultimoErroEm = new Date();
+  }
+
+  if (status === 429) {
+    update.groq_callsQuotaExceeded = FieldValue.increment(1);
+  }
+
+  if (headers) {
+    if (headers.remaining !== -1 && headers.remaining !== undefined && headers.remaining !== null) {
+      update.groq_remainingAtLastCall = headers.remaining;
+    }
+    if (headers.limit !== -1 && headers.limit !== undefined && headers.limit !== null) {
+      update.groq_limitRequests = headers.limit;
+    }
+    if (headers.resetRequests) {
+      update.groq_resetRequests = headers.resetRequests;
+    }
+  }
+
+  try {
+    await ref.set(update, { merge: true });
+  } catch (err) {
+    console.log(`   ⚠️ Erro ao resolver reserva Groq: ${err.message}`);
+  }
+}
+
+// ============================================================
+// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — v4.5
+// ============================================================
+// Retorna { data, headers, status, error }.
+// - data: objeto {categoria, impacto, motivo} ou null
+// - headers: { remaining, limit, resetRequests } ou null
+// - status: HTTP status (200, 429, etc) ou null
+// - error: mensagem de erro ou null
 async function analisarNoticiaComIA(titulo, resumo) {
   const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey) {
+    return { data: null, headers: null, status: null, error: 'GROQ_API_KEY ausente' };
+  }
 
   try {
     const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
@@ -1693,30 +1734,56 @@ Se não conseguir, retorne: {"erro": "motivo"}`
       timeout: 10000
     });
 
-    let content = response.data.choices[0].message.content;
-    content = content.replace(/```json/g, '').replace(/```/g, '').trim();
+    // Captura headers (mesmo se JSON parse falhar depois)
+    const headers = {
+      remaining: parseInt(response.headers['x-ratelimit-remaining-requests'] ?? '-1'),
+      limit: parseInt(response.headers['x-ratelimit-limit-requests'] ?? '-1'),
+      resetRequests: response.headers['x-ratelimit-reset-requests'] || null
+    };
 
-    return JSON.parse(content);
+    try {
+      let content = response.data.choices[0].message.content;
+      content = content.replace(/```json/g, '').replace(/```/g, '').trim();
+      const parsed = JSON.parse(content);
+      return { data: parsed, headers, status: response.status, error: null };
+    } catch (parseErr) {
+      console.log(`   ⚠️ Erro parse JSON da IA: ${parseErr.message}`);
+      return { data: null, headers, status: response.status, error: 'JSON parse: ' + parseErr.message };
+    }
 
   } catch (error) {
+    let headers = null;
+    if (error.response?.headers) {
+      try {
+        headers = {
+          remaining: parseInt(error.response.headers['x-ratelimit-remaining-requests'] ?? '-1'),
+          limit: parseInt(error.response.headers['x-ratelimit-limit-requests'] ?? '-1'),
+          resetRequests: error.response.headers['x-ratelimit-reset-requests'] || null
+        };
+      } catch (e) { /* ignore */ }
+    }
     console.log(`   ⚠️ Erro na IA: ${error.message}`);
     if (error.response && error.response.data) {
       console.log(`   Detalhe: ${JSON.stringify(error.response.data)}`);
     }
-    return null;
+    return {
+      data: null,
+      headers,
+      status: error.response?.status || null,
+      error: error.message
+    };
   }
 }
 
 // ============================================================
 // A2 — REPROCESSAR QUARENTENA
 // ============================================================
-// Notícias que caíram em quarentena (iaFalhou=true) no passado são
-// reprocessadas aqui. Backoff exponencial. Sem envio de email.
 async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
   console.log('\n🔄 Verificando quarentena (notícias com iaFalhou=true)...');
 
   const recuperadas = [];
   const agora = new Date();
+  const hoje = agora.toISOString().split('T')[0];
 
   try {
     const snapshot = await db.collection('noticias')
@@ -1729,7 +1796,6 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
       return recuperadas;
     }
 
-    // Filtra em memória (evita índice composto)
     const candidatas = snapshot.docs
       .filter(d => {
         const dd = d.data();
@@ -1738,14 +1804,14 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
         const prox = dd.proximaTentativaEm;
         if (prox) {
           const proxDate = prox.toDate ? prox.toDate() : new Date(prox);
-          if (proxDate > agora) return false;  // ainda em cooldown
+          if (proxDate > agora) return false;
         }
         return true;
       })
       .sort((a, b) => {
         const da = a.data().dataColeta?.toDate?.() || new Date(0);
         const db_ = b.data().dataColeta?.toDate?.() || new Date(0);
-        return da - db_;  // mais antigas primeiro
+        return da - db_;
       })
       .slice(0, MAX_REPROCESSAMENTO);
 
@@ -1765,7 +1831,18 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
       console.log(`   🔄 ${titulo.slice(0, 60)} (tentativa ${tentativasAtuais + 1}/5)`);
 
       try {
-        const ia = await analisarNoticiaComIA(titulo, resumo);
+        // A8 — reserva transacional
+        const reserva = await reservarChamadaGroq(db, hoje, GROQ_BUDGET_DIARIO);
+        if (!reserva.reservado) {
+          console.log(`      ⏭️ Pulando — ${reserva.motivo}`);
+          continue;
+        }
+
+        const iaResult = await analisarNoticiaComIA(titulo, resumo);
+        const ia = iaResult.data;
+
+        // Resolve a reserva (sucesso = ia !== null)
+        await resolverChamadaGroq(db, hoje, !!ia, iaResult.headers, iaResult.status);
 
         if (ia) {
           const textoCompleto = normalizar(`${titulo} ${resumo}`);
@@ -1881,11 +1958,31 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
 
 async function coletarNoticias() {
 
-  console.log('📡 Iniciando Monitor de Impactos v4.4...');
+  console.log('📡 Iniciando Monitor de Impactos v4.5...');
 
   if (getApps().length === 0) initializeApp();
   const db = getFirestore();
   const parser = new Parser();
+
+  const hoje = new Date().toISOString().split('T')[0];
+
+  // Log do estado Groq (visibilidade)
+  try {
+    const metricDoc = await db.collection('metrics').doc(hoje).get();
+    if (metricDoc.exists) {
+      const d = metricDoc.data();
+      const erros = d.groq_errosConsecutivos || 0;
+      const ultimoErro = d.groq_ultimoErroEm?.toDate?.();
+      const circuitMsg = erros >= 3 && ultimoErro
+        ? ` | circuit aberto (${Math.round((new Date() - ultimoErro) / 60000)}min atrás)`
+        : '';
+      console.log(`📊 Groq hoje: ${d.groq_callsTotal || 0}/${GROQ_BUDGET_DIARIO} chamadas, erros consecutivos: ${erros}${circuitMsg}`);
+    } else {
+      console.log(`📊 Groq hoje: 0/${GROQ_BUDGET_DIARIO} chamadas (primeiro run do dia)`);
+    }
+  } catch (e) {
+    console.log(`⚠️ Não foi possível ler estado Groq: ${e.message}`);
+  }
 
   let total = 0;
   const noticiasCriticas = [];
@@ -1903,11 +2000,6 @@ async function coletarNoticias() {
     }
   }
 
-  // Circuit breaker: para de chamar IA depois de N erros consecutivos.
-  let iaErrosConsecutivos = 0;
-  const MAX_IA_ERROS_CONSECUTIVOS = 3;
-  let iaCircuitAberto = false;
-
   for (const fonte of FONTES) {
     try {
       console.log(`\n📡 ${fonte.nome}`);
@@ -1919,9 +2011,6 @@ async function coletarNoticias() {
         const link = item.link || '#';
         const dataPub = item.pubDate ? new Date(item.pubDate) : new Date();
 
-        // ----------------------------------------------------------
-        // FILTRO DE DATA: ignora notícias com mais de 48h
-        // ----------------------------------------------------------
         const agora = new Date();
         const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
 
@@ -1931,9 +2020,6 @@ async function coletarNoticias() {
           continue;
         }
 
-        // ----------------------------------------------------------
-        // PRÉ-FILTRO: descarta antes da IA (economiza RPD)
-        // ----------------------------------------------------------
         if (deveDescartarAntesDeIA(titulo)) {
           console.log(`📰 ${titulo.slice(0, 70)}`);
           console.log(`   ⏭️ Pré-filtro — não gasta IA`);
@@ -1949,20 +2035,22 @@ async function coletarNoticias() {
         let nivelFinal = analise.nivel;
         let iaFalhou = false;
 
-        // ----------------------------------------------------------
-        // IA — só chama se não foi bloqueada por palavra-chave
-        // ----------------------------------------------------------
         if (!analise.bloqueadoPorPalavraChave) {
 
-          if (iaCircuitAberto) {
+          // A8 — reserva transacional antes de chamar IA
+          const reserva = await reservarChamadaGroq(db, hoje, GROQ_BUDGET_DIARIO);
+
+          if (!reserva.reservado) {
             iaFalhou = true;
-            console.log(`   ⚡ Circuit breaker aberto — pulando IA, quarentena`);
+            console.log(`   ⏭️ IA pausada (${reserva.motivo}) — quarentena`);
           } else {
-            const ia = await analisarNoticiaComIA(titulo, resumo);
+            const iaResult = await analisarNoticiaComIA(titulo, resumo);
+            const ia = iaResult.data;
+
+            // A8 — resolve reserva + persiste headers
+            await resolverChamadaGroq(db, hoje, !!ia, iaResult.headers, iaResult.status);
 
             if (ia) {
-              iaErrosConsecutivos = 0;
-
               const categoriaIA = ia.categoria;
               const scoreIA = ia.categoria === 'irrelevante' ? 0 : ia.impacto;
 
@@ -1990,14 +2078,7 @@ async function coletarNoticias() {
 
               console.log(`   🤖 IA: Categoria=${categoria} | Impacto=${scoreFinal} (${ia.motivo})`);
             } else {
-              iaErrosConsecutivos++;
               iaFalhou = true;
-
-              if (iaErrosConsecutivos >= MAX_IA_ERROS_CONSECUTIVOS) {
-                iaCircuitAberto = true;
-                console.log(`   ⚡ Circuit breaker aberto após ${iaErrosConsecutivos} erros`);
-              }
-
               console.log(`   ⚠️ IA falhou — quarentena (painel_interno)`);
             }
           }
@@ -2014,14 +2095,11 @@ async function coletarNoticias() {
         else nivelFinal = 'DESCARTAR';
         analise.nivel = nivelFinal;
 
-        // ----------------------------------------------------------
-        // DECISÃO
-        // ----------------------------------------------------------
         let decisao;
         if (iaFalhou) {
           decisao = {
             status: 'painel_interno',
-            motivo: 'IA falhou (429/400/timeout) — quarentena para reprocessamento',
+            motivo: 'IA falhou (429/400/timeout/budget) — quarentena para reprocessamento',
             limiarUsado: 0,
             severidadeCritica: false,
             riscoAlto: false,
@@ -2039,7 +2117,6 @@ async function coletarNoticias() {
           continue;
         }
 
-        // A2 — dedup diferenciando quarentena
         const existing = await db.collection('noticias').where('link', '==', link).get();
         if (!existing.empty) {
           const existingData = existing.docs[0].data();
@@ -2098,7 +2175,6 @@ async function coletarNoticias() {
           dataExpiracao: calcularDataExpiracao(categoria, decisao.severidadeCritica)
         };
 
-        // A2 — campos de quarentena quando iaFalhou
         if (decisao.iaFalhou) {
           noticia.tentativasQuarentena = 0;
           noticia.proximaTentativaEm = new Date(Date.now() + 30 * 60 * 1000);
