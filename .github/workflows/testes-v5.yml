@@ -23,7 +23,12 @@ jobs:
       - name: Validar sintaxe
         run: |
           node --check scripts/v5/queue_contract.cjs
+          node --check scripts/v5/queue_repository.cjs
           node --check scripts/v5/test_queue_contract.cjs
+          node --check scripts/v5/test_queue_repository.cjs
 
-      - name: Executar testes dos contratos
+      - name: Testar contratos
         run: node scripts/v5/test_queue_contract.cjs
+
+      - name: Testar repositório
+        run: node scripts/v5/test_queue_repository.cjs
