@@ -554,7 +554,7 @@ const RODOVIAS_MONITORADAS = [
 // ============================================================
 
 const FONTES = [
-  { nome: 'G1 - Segurança Pública', url: 'https://g1.globo.com/rss/g1/seguranca/', categoria: 'policial' },
+  { nome: 'G1 - Geral (inclui Segurança)', url: 'https://g1.globo.com/rss/g1/', categoria: 'policial' },
   { nome: 'G1 - São Paulo', url: 'https://g1.globo.com/rss/g1/sp/sao-paulo/', categoria: 'geral' },
   { nome: 'G1 - Campinas', url: 'https://g1.globo.com/rss/g1/sp/campinas-regiao/', categoria: 'geral' },
   { nome: 'G1 - Minas Gerais', url: 'https://g1.globo.com/rss/g1/mg/minas-gerais/', categoria: 'geral' },
