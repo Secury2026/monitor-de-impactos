@@ -285,5 +285,5 @@ module.exports = [
     categoria_esperada: 'geral',
     decisao_esperada: 'nao_publicar',
     nota: 'Keyword-only não detecta "calor" sem "onda de calor"/"calor extremo"'
-   },
-
+   }
+];
