@@ -1079,6 +1079,7 @@ function determinarCategoria(analise, texto) {
   }
 
   return melhor;
+}
 
 // ============================================================
 // SEVERIDADE CRÍTICA
