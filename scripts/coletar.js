@@ -1,19 +1,22 @@
 // ============================================================
-// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.5
+// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.6
 // ============================================================
-// Mudanças em relação à v4.4:
-//   - A4: circuit breaker persistido em /metrics/{date}
-//         (antes era variável local, resetava a cada run)
-//         Circuit aberto = 3 erros consecutivos E último erro < 60min
-//         Auto-recuperação após 60min
-//   - A8: budget transacional + headers da Groq
-//         Reserva atômica antes de cada chamada IA
-//         Budget diário default = 80 (margem para 100 RPD)
-//         Headers x-ratelimit-remaining-requests capturados e persistidos
-//         Sem fallback "999" — header ausente vira null
-//   - analisarNoticiaComIA retorna { data, headers, status, error }
-//   - Helpers novos: reservarChamadaGroq, resolverChamadaGroq
-//   - reprocessarQuarentena compartilha budget com coleta
+// Mudanças em relação à v4.5:
+//   - A5: CEMADEN migrado para API JSON (wsAlertas2)
+//         Antigo RSS retornava boletins de 2021 (site congelado).
+//         Novo endpoint: https://painelalertas.cemaden.gov.br/wsAlertas2
+//         Filtra status=1 (ativos), ordena por severidade
+//   - A5: retry com backoff para INMET (e todas as fontes RSS)
+//         3 tentativas (5s, 15s, 30s)
+//   - A5: filtro de 48h condicional por fonte
+//         CEMADEN: não filtra (status=1 = ativo)
+//         INMET: extrai "Fim" do aviso; ignora só se expirado
+//         Outras: 48h padrão
+//   - A5: keywords CEMADEN no pipeline (risco hidrológico,
+//         movimento de massa, enxurrada)
+//   - A5: hard stop para bloqueio por palavra-chave
+//         (antes: -60 era só penalidade, score alto passava mesmo assim)
+//         Corrige o caso "Falha de luz fecha bares no Rio"
 // ============================================================
 
 const { initializeApp, getApps } = require('firebase-admin/app');
@@ -29,7 +32,7 @@ const { Resend } = require('resend');
 const DIAS_PADRAO = 2;
 const SCORE_ALERTA = 70;
 const MAX_NOTICIAS_POR_FONTE = 3;
-const GROQ_BUDGET_DIARIO = 80;   // margem para 100 RPD (free tier)
+const GROQ_BUDGET_DIARIO = 80;
 
 // ------------------------------------------------------------
 // LIMIARES POR CATEGORIA
@@ -312,7 +315,11 @@ const EVENTOS_OPERACIONAIS = {
       'aviso meteorológico', 'aviso meteorologico',
       'defesa civil',
       'previsão do tempo', 'previsao do tempo',
-      'previsão para hoje', 'previsao para hoje'
+      'previsão para hoje', 'previsao para hoje',
+      // A5 — CEMADEN
+      'risco hidrológico', 'risco hidrologico',
+      'movimento de massa',
+      'enxurrada'
     ],
     peso: 32
   },
@@ -564,10 +571,10 @@ const FONTES = [
   { nome: 'G1 - Rio de Janeiro', url: 'https://g1.globo.com/rss/g1/rj/rio-de-janeiro/', categoria: 'geral' },
   { nome: 'CNN Brasil', url: 'https://www.cnnbrasil.com.br/feed/', categoria: 'geral' },
   { nome: 'Agência Brasil', url: 'https://agenciabrasil.ebc.com.br/rss/geral/feed.xml', categoria: 'geral' },
-  // TODO: URL quebrada (ECONNRESET / timeout). Descobrir endpoint atual do INMET.
   { nome: 'INMET - Alertas', url: 'https://apiprevmet3.inmet.gov.br/avisos/rss', categoria: 'clima' },
-  // TODO: URL retornando arquivo de 2021. Corrigir para pegar boletins ativos.
-  { nome: 'CEMADEN - Alertas', url: 'http://www.cemaden.gov.br/feed/', categoria: 'clima' },
+  // A5 — CEMADEN migrado para API JSON (wsAlertas2). O parser RSS padrão
+  // NÃO é usado para esta fonte — ver buscarAlertasCemadenComRetry().
+  { nome: 'CEMADEN - Alertas', url: 'https://painelalertas.cemaden.gov.br/wsAlertas2', categoria: 'clima' },
   { nome: 'Portal do Trânsito', url: 'https://www.portaldotransito.com.br/feed/', categoria: 'transito' }
 ];
 
@@ -857,7 +864,10 @@ function determinarCategoria(analise, texto) {
     'alerta meteorológico', 'alerta meteorologico',
     'alerta de chuva', 'alerta de tempestade',
     'aviso de tempestade', 'aviso meteorológico', 'aviso meteorologico',
-    'defesa civil alerta', 'defesa civil emite'
+    'defesa civil alerta', 'defesa civil emite',
+    // A5 — CEMADEN
+    'risco hidrológico', 'risco hidrologico',
+    'movimento de massa'
   ].some(t => t2.includes(normalizar(t)));
 
   const climaPrevisto = [
@@ -1109,7 +1119,10 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
       'alerta meteorológico', 'alerta meteorologico',
       'alerta de chuva', 'alerta de tempestade',
       'aviso de tempestade', 'aviso meteorológico', 'aviso meteorologico',
-      'defesa civil alerta', 'defesa civil emite'
+      'defesa civil alerta', 'defesa civil emite',
+      // A5 — CEMADEN
+      'risco hidrológico', 'risco hidrologico',
+      'movimento de massa'
     ]);
 
     const climaPrevisto = tem([
@@ -1324,6 +1337,19 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
 // ============================================================
 
 function decidirPublicacao(texto, analise, categoria, fonte) {
+  // A5 — hard stop: bloqueio por palavra-chave não publica
+  // Antes: o -60 era só penalidade, e score alto passava mesmo assim
+  // Caso real: "Falha de luz fecha bares no Rio" (score 42 passou)
+  if (analise.bloqueadoPorPalavraChave) {
+    return {
+      status: 'painel_interno',
+      motivo: 'Bloqueada por palavra-chave — painel interno (não publica)',
+      limiarUsado: 0,
+      severidadeCritica: false,
+      riscoAlto: false
+    };
+  }
+
   const cat = (categoria || 'geral').toLowerCase();
   const limiar = LIMIARES_POR_CATEGORIA[cat] ?? LIMIARES_POR_CATEGORIA.padrao;
   const fonteNorm = normalizar(fonte);
@@ -1417,7 +1443,7 @@ async function geocodificar(cidade) {
   try {
     const response = await axios.get('https://nominatim.openstreetmap.org/search', {
       params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
-      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.5' },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.6' },
       timeout: 10000
     });
     if (response.data && response.data.length > 0) {
@@ -1530,8 +1556,7 @@ async function enviarResumo(noticiasCriticas) {
 // ============================================================
 // A8 — RESERVA TRANSACIONAL DE CHAMADA GROQ
 // ============================================================
-// Reserva uma chamada antes de chamar a IA. Previne que runs
-// concorrentes estourem a cota juntos.
+
 async function reservarChamadaGroq(db, hoje, budget) {
   const ref = db.collection('metrics').doc(hoje);
   let reservado = false;
@@ -1546,13 +1571,11 @@ async function reservarChamadaGroq(db, hoje, budget) {
       const ultimoErro = d.groq_ultimoErroEm?.toDate?.() || null;
       const remaining = d.groq_remainingAtLastCall;
 
-      // Guard 1: budget diário
       if (callsTotal >= budget) {
         motivo = 'budget_diario_atingido';
         return;
       }
 
-      // Guard 2: circuit breaker (3 erros consecutivos + < 60min desde último)
       if (erros >= 3 && ultimoErro) {
         const diffMin = (new Date() - ultimoErro) / (1000 * 60);
         if (diffMin < 60) {
@@ -1561,13 +1584,11 @@ async function reservarChamadaGroq(db, hoje, budget) {
         }
       }
 
-      // Guard 3: header remaining < 10
       if (remaining !== null && remaining !== undefined && remaining < 10) {
         motivo = 'quota_header_baixa';
         return;
       }
 
-      // Reserva atômica
       tx.set(ref, {
         groq_callsTotal: FieldValue.increment(1),
         groq_reservasAbertas: FieldValue.increment(1),
@@ -1584,7 +1605,6 @@ async function reservarChamadaGroq(db, hoje, budget) {
   return { reservado, motivo };
 }
 
-// Resolve a reserva (sucesso ou falha) e atualiza estado persistido
 async function resolverChamadaGroq(db, hoje, sucesso, headers, status) {
   const ref = db.collection('metrics').doc(hoje);
 
@@ -1627,13 +1647,9 @@ async function resolverChamadaGroq(db, hoje, sucesso, headers, status) {
 }
 
 // ============================================================
-// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — v4.5
+// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — v4.6
 // ============================================================
-// Retorna { data, headers, status, error }.
-// - data: objeto {categoria, impacto, motivo} ou null
-// - headers: { remaining, limit, resetRequests } ou null
-// - status: HTTP status (200, 429, etc) ou null
-// - error: mensagem de erro ou null
+
 async function analisarNoticiaComIA(titulo, resumo) {
   const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) {
@@ -1734,7 +1750,6 @@ Se não conseguir, retorne: {"erro": "motivo"}`
       timeout: 10000
     });
 
-    // Captura headers (mesmo se JSON parse falhar depois)
     const headers = {
       remaining: parseInt(response.headers['x-ratelimit-remaining-requests'] ?? '-1'),
       limit: parseInt(response.headers['x-ratelimit-limit-requests'] ?? '-1'),
@@ -1778,6 +1793,7 @@ Se não conseguir, retorne: {"erro": "motivo"}`
 // ============================================================
 // A2 — REPROCESSAR QUARENTENA
 // ============================================================
+
 async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
   console.log('\n🔄 Verificando quarentena (notícias com iaFalhou=true)...');
 
@@ -1831,7 +1847,6 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
       console.log(`   🔄 ${titulo.slice(0, 60)} (tentativa ${tentativasAtuais + 1}/5)`);
 
       try {
-        // A8 — reserva transacional
         const reserva = await reservarChamadaGroq(db, hoje, GROQ_BUDGET_DIARIO);
         if (!reserva.reservado) {
           console.log(`      ⏭️ Pulando — ${reserva.motivo}`);
@@ -1841,7 +1856,6 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
         const iaResult = await analisarNoticiaComIA(titulo, resumo);
         const ia = iaResult.data;
 
-        // Resolve a reserva (sucesso = ia !== null)
         await resolverChamadaGroq(db, hoje, !!ia, iaResult.headers, iaResult.status);
 
         if (ia) {
@@ -1917,7 +1931,6 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
             recuperadas.push(noticiaRecuperada);
           }
         } else {
-          // IA falhou de novo → backoff exponencial
           const novasTentativas = tentativasAtuais + 1;
 
           if (novasTentativas >= 5) {
@@ -1953,12 +1966,96 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
 }
 
 // ============================================================
+// A5 — PARSE COM RETRY (para INMET e demais RSS)
+// ============================================================
+
+async function parseURLComRetry(parser, url, maxTentativas = 3) {
+  const delays = [5000, 15000, 30000];
+  let ultimoErro = null;
+
+  for (let i = 0; i < maxTentativas; i++) {
+    try {
+      return await parser.parseURL(url);
+    } catch (err) {
+      ultimoErro = err;
+      console.log(`   ⚠️ Tentativa ${i + 1}/${maxTentativas} falhou: ${err.message}`);
+      if (i < maxTentativas - 1) {
+        const delay = delays[i] || 30000;
+        console.log(`      Aguardando ${Math.round(delay / 1000)}s...`);
+        await new Promise(r => setTimeout(r, delay));
+      }
+    }
+  }
+
+  throw ultimoErro;
+}
+
+// ============================================================
+// A5 — CEMADEN: novo endpoint JSON (wsAlertas2)
+// ============================================================
+// O site cemaden.gov.br/feed (RSS) retornava boletins de 2021.
+// Novo endpoint: painelalertas.cemaden.gov.br/wsAlertas2 (JSON).
+// Filtra status=1 (ativos), ordena por severidade.
+async function buscarAlertasCemadenComRetry(maxTentativas = 3) {
+  const delays = [5000, 15000, 30000];
+  let ultimoErro = null;
+
+  for (let i = 0; i < maxTentativas; i++) {
+    try {
+      const response = await axios.get('https://painelalertas.cemaden.gov.br/wsAlertas2', {
+        timeout: 15000,
+        headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.6' }
+      });
+
+      const alertas = response.data?.alertas || [];
+      const ativos = alertas.filter(a => a.status === 1);
+      console.log(`   📋 CEMADEN retornou ${alertas.length} alertas (${ativos.length} ativos)`);
+
+      const severityOrder = { 'muito alto': 4, 'severo': 4, 'alto': 3, 'moderado': 2, 'baixo': 1 };
+
+      return ativos
+        .sort((a, b) => {
+          const sevDiff = (severityOrder[b.nivel?.toLowerCase()] || 0) - (severityOrder[a.nivel?.toLowerCase()] || 0);
+          if (sevDiff !== 0) return sevDiff;
+          // Se mesma severidade, mais recente primeiro
+          try {
+            return new Date(b.datahoracriacao) - new Date(a.datahoracriacao);
+          } catch (e) {
+            return 0;
+          }
+        })
+        .map(a => ({
+          title: `CEMADEN: ${a.evento || 'Alerta'} em ${a.municipio || 'município'} (${a.uf || 'N/A'})`,
+          link: `https://painelalertas.cemaden.gov.br/?cod=${a.cod_alerta}`,
+          contentSnippet: `Nível: ${a.nivel || 'N/A'}. Município: ${a.municipio || 'N/A'}/${a.uf || 'N/A'}. Evento: ${a.evento || 'N/A'}.`,
+          pubDate: (() => {
+            if (!a.datahoracriacao) return new Date().toISOString();
+            const d = new Date(a.datahoracriacao);
+            return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+          })()
+        }));
+
+    } catch (err) {
+      ultimoErro = err;
+      console.log(`   ⚠️ CEMADEN tentativa ${i + 1}/${maxTentativas} falhou: ${err.message}`);
+      if (i < maxTentativas - 1) {
+        const delay = delays[i] || 30000;
+        console.log(`      Aguardando ${Math.round(delay / 1000)}s...`);
+        await new Promise(r => setTimeout(r, delay));
+      }
+    }
+  }
+
+  throw ultimoErro;
+}
+
+// ============================================================
 // COLETA PRINCIPAL
 // ============================================================
 
 async function coletarNoticias() {
 
-  console.log('📡 Iniciando Monitor de Impactos v4.5...');
+  console.log('📡 Iniciando Monitor de Impactos v4.6...');
 
   if (getApps().length === 0) initializeApp();
   const db = getFirestore();
@@ -1966,7 +2063,7 @@ async function coletarNoticias() {
 
   const hoje = new Date().toISOString().split('T')[0];
 
-  // Log do estado Groq (visibilidade)
+  // Log do estado Groq
   try {
     const metricDoc = await db.collection('metrics').doc(hoje).get();
     if (metricDoc.exists) {
@@ -2003,7 +2100,17 @@ async function coletarNoticias() {
   for (const fonte of FONTES) {
     try {
       console.log(`\n📡 ${fonte.nome}`);
-      const feed = await parser.parseURL(fonte.url);
+
+      const ehCemaden = fonte.nome.includes('CEMADEN');
+      const ehInmet = fonte.nome.includes('INMET');
+
+      let feed;
+      if (ehCemaden) {
+        const items = await buscarAlertasCemadenComRetry();
+        feed = { items };
+      } else {
+        feed = await parseURLComRetry(parser, fonte.url);
+      }
 
       for (const item of feed.items.slice(0, MAX_NOTICIAS_POR_FONTE)) {
         const titulo = item.title || 'Sem título';
@@ -2012,14 +2119,42 @@ async function coletarNoticias() {
         const dataPub = item.pubDate ? new Date(item.pubDate) : new Date();
 
         const agora = new Date();
-        const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
 
-        if (idadeHoras > 48) {
-          console.log(`📰 ${titulo.slice(0, 70)}`);
-          console.log(`   ⏰ Antiga (${Math.round(idadeHoras)}h) — IGNORADA`);
-          continue;
+        // ----------------------------------------------------------
+        // FILTRO DE DATA: regras específicas por tipo de fonte (A5)
+        // ----------------------------------------------------------
+        if (ehCemaden) {
+          // CEMADEN: alertas com status=1 já são ativos — não filtra por idade
+        } else if (ehInmet) {
+          // INMET: tenta extrair "Fim" do texto do aviso
+          const fimMatch = resumo.match(/Fim[\s:]+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)/i);
+          if (fimMatch) {
+            const fimStr = fimMatch[1].replace(' ', 'T').replace(/\.\d+$/, '');
+            const fimDate = new Date(fimStr + '-03:00');
+            if (fimDate < agora) {
+              console.log(`📰 ${titulo.slice(0, 70)}`);
+              console.log(`   ⏰ Aviso INMET expirado (Fim: ${fimMatch[1]}) — IGNORADO`);
+              continue;
+            }
+          } else {
+            const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
+            if (idadeHoras > 48) {
+              console.log(`📰 ${titulo.slice(0, 70)}`);
+              console.log(`   ⏰ Antiga (sem Fim extraível, ${Math.round(idadeHoras)}h) — IGNORADA`);
+              continue;
+            }
+          }
+        } else {
+          // Outras fontes: 48h padrão
+          const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
+          if (idadeHoras > 48) {
+            console.log(`📰 ${titulo.slice(0, 70)}`);
+            console.log(`   ⏰ Antiga (${Math.round(idadeHoras)}h) — IGNORADA`);
+            continue;
+          }
         }
 
+        // PRÉ-FILTRO
         if (deveDescartarAntesDeIA(titulo)) {
           console.log(`📰 ${titulo.slice(0, 70)}`);
           console.log(`   ⏭️ Pré-filtro — não gasta IA`);
@@ -2036,8 +2171,6 @@ async function coletarNoticias() {
         let iaFalhou = false;
 
         if (!analise.bloqueadoPorPalavraChave) {
-
-          // A8 — reserva transacional antes de chamar IA
           const reserva = await reservarChamadaGroq(db, hoje, GROQ_BUDGET_DIARIO);
 
           if (!reserva.reservado) {
@@ -2047,7 +2180,6 @@ async function coletarNoticias() {
             const iaResult = await analisarNoticiaComIA(titulo, resumo);
             const ia = iaResult.data;
 
-            // A8 — resolve reserva + persiste headers
             await resolverChamadaGroq(db, hoje, !!ia, iaResult.headers, iaResult.status);
 
             if (ia) {
