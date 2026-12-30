@@ -1,13 +1,15 @@
 // ============================================================
-// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.2
+// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.3
 // ============================================================
-// Mudanças em relação à v4.1:
-//   - A1: hard rules reaplicadas depois da resposta da IA
-//         A IA não pode mais sobrescrever restrições determinísticas
-//         (transito 2 camadas, morte em acidente + PepsiCo, infraestrutura, etc.)
-//   - Nova função validarHardRulesReaplicadas()
-//   - analise.operacionalReal não é mais setado por IA sem validação
-//   - Se hard rule rejeitar a categoria da IA → categoria='geral', score=0
+// Mudanças em relação à v4.2:
+//   - A2: quarentena com reprocessamento
+//         Notícias com iaFalhou=true são reprocessadas em runs futuros
+//         (antes ficavam órfãs por causa da dedup por link)
+//   - Nova função reprocessarQuarentena() chamada no início do run
+//   - Backoff exponencial: 30min, 2h, 6h, 12h, 24h
+//   - Limite de 5 tentativas; depois marca quarentenaEsgotada=true
+//   - Cap de 5 itens reprocessados por run (economiza cota Groq)
+//   - Dedup distingue "Duplicada" de "Em quarentena"
 // ============================================================
 
 const { initializeApp, getApps } = require('firebase-admin/app');
@@ -22,7 +24,7 @@ const { Resend } = require('resend');
 
 const DIAS_PADRAO = 2;
 const SCORE_ALERTA = 70;
-const MAX_NOTICIAS_POR_FONTE = 3;   // era 8 — economiza RPD da IA
+const MAX_NOTICIAS_POR_FONTE = 3;
 
 // ------------------------------------------------------------
 // LIMIARES POR CATEGORIA
@@ -1035,8 +1037,6 @@ function detectarSeveridadeCritica(texto, analise) {
 // A1 — HARD RULES REAPLICADAS DEPOIS DA IA
 // ============================================================
 // Garante que a IA não sobrescreva restrições determinísticas.
-// Recebe a categoria sugerida pela IA e o texto normalizado.
-// Retorna { ok: true, motivo: null } ou { ok: false, motivo: '...' }.
 function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
   const cat = (categoriaIA || '').toLowerCase();
   const tem = (arr) => arr.some(t => t2.includes(normalizar(t)));
@@ -1370,7 +1370,7 @@ async function geocodificar(cidade) {
   try {
     const response = await axios.get('https://nominatim.openstreetmap.org/search', {
       params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
-      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.2' },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.3' },
       timeout: 10000
     });
     if (response.data && response.data.length > 0) {
@@ -1597,12 +1597,182 @@ Se não conseguir, retorne: {"erro": "motivo"}`
 }
 
 // ============================================================
+// A2 — REPROCESSAR QUARENTENA
+// ============================================================
+// Notícias que caíram em quarentena (iaFalhou=true) no passado são
+// reprocessadas aqui. Backoff exponencial. Sem envio de email.
+// Retorna array de notícias recuperadas (para entrar em noticiasCriticas).
+async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
+  console.log('\n🔄 Verificando quarentena (notícias com iaFalhou=true)...');
+
+  const recuperadas = [];
+  const agora = new Date();
+
+  try {
+    const snapshot = await db.collection('noticias')
+      .where('iaFalhou', '==', true)
+      .limit(50)
+      .get();
+
+    if (snapshot.empty) {
+      console.log('   ✅ Nenhuma notícia em quarentena.');
+      return recuperadas;
+    }
+
+    // Filtra em memória (evita índice composto)
+    const candidatas = snapshot.docs
+      .filter(d => {
+        const dd = d.data();
+        const tentativas = dd.tentativasQuarentena || 0;
+        if (tentativas >= 5) return false;
+        const prox = dd.proximaTentativaEm;
+        if (prox) {
+          const proxDate = prox.toDate ? prox.toDate() : new Date(prox);
+          if (proxDate > agora) return false;  // ainda em cooldown
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const da = a.data().dataColeta?.toDate?.() || new Date(0);
+        const db_ = b.data().dataColeta?.toDate?.() || new Date(0);
+        return da - db_;  // mais antigas primeiro
+      })
+      .slice(0, MAX_REPROCESSAMENTO);
+
+    if (candidatas.length === 0) {
+      console.log('   ✅ Nenhuma notícia elegível (cooldown ou tentativas esgotadas).');
+      return recuperadas;
+    }
+
+    console.log(`   📋 ${candidatas.length} notícia(s) para reprocessar.`);
+
+    for (const doc of candidatas) {
+      const data = doc.data();
+      const titulo = data.titulo || '';
+      const resumo = data.resumo || '';
+      const tentativasAtuais = data.tentativasQuarentena || 0;
+
+      console.log(`   🔄 ${titulo.slice(0, 60)} (tentativa ${tentativasAtuais + 1}/5)`);
+
+      try {
+        const ia = await analisarNoticiaComIA(titulo, resumo);
+
+        if (ia) {
+          const textoCompleto = normalizar(`${titulo} ${resumo}`);
+          const analise = calcularRelevancia(titulo, resumo, data.fonte || '');
+
+          let categoria = ia.categoria;
+          let scoreFinal = ia.categoria === 'irrelevante' ? 0 : ia.impacto;
+
+          if (ia.categoria === 'irrelevante') {
+            categoria = 'irrelevante';
+            scoreFinal = 0;
+            analise.operacionalReal = false;
+            analise.motivos.push('IA declarou irrelevante (reprocessamento)');
+          } else {
+            const hard = validarHardRulesReaplicadas(categoria, textoCompleto, analise);
+            if (!hard.ok) {
+              categoria = 'geral';
+              scoreFinal = 0;
+              analise.operacionalReal = false;
+              analise.motivos.push(`hard rule sobrepõe IA (reprocessamento): ${hard.motivo}`);
+            } else {
+              if (scoreFinal >= 40) {
+                analise.operacionalReal = true;
+                analise.motivos.push(`operacionalReal: IA confirmou (${categoria}/${scoreFinal})`);
+              }
+            }
+          }
+
+          analise.score = scoreFinal;
+          let nivelFinal = 'DESCARTAR';
+          if (scoreFinal >= 85) nivelFinal = 'CRÍTICO';
+          else if (scoreFinal >= 70) nivelFinal = 'ALTO';
+          else if (scoreFinal >= 40) nivelFinal = 'MONITORAR';
+          analise.nivel = nivelFinal;
+
+          const decisao = decidirPublicacao(textoCompleto, analise, categoria, data.fonte || '');
+
+          const update = {
+            iaFalhou: false,
+            reprocessadoEm: agora,
+            categoria,
+            score: scoreFinal,
+            nivel: nivelFinal,
+            statusPublicacao: decisao.status,
+            motivoPublicacao: decisao.motivo,
+            limiarUsado: decisao.limiarUsado,
+            severidadeCritica: decisao.severidadeCritica,
+            riscoAlto: decisao.riscoAlto || false,
+            operacionalReal: analise.operacionalReal,
+            motivos: analise.motivos,
+            tentativasQuarentena: tentativasAtuais + 1,
+            ultimaTentativaEm: agora
+          };
+
+          await doc.ref.update(update);
+
+          console.log(`      ✅ Recuperada: cat=${categoria} score=${scoreFinal} status=${decisao.status}`);
+
+          // Constrói objeto para eventual envio de alerta
+          if (decisao.status !== 'painel_interno' && decisao.status !== 'nao_publicar') {
+            const noticiaRecuperada = {
+              titulo,
+              resumo,
+              link: data.link,
+              fonte: data.fonte,
+              categoria,
+              score: scoreFinal,
+              nivel: nivelFinal,
+              severidadeCritica: decisao.severidadeCritica,
+              riscoAlto: decisao.riscoAlto || false,
+              statusPublicacao: decisao.status
+            };
+            recuperadas.push(noticiaRecuperada);
+          }
+        } else {
+          // IA falhou de novo → backoff exponencial
+          const novasTentativas = tentativasAtuais + 1;
+
+          if (novasTentativas >= 5) {
+            await doc.ref.update({
+              tentativasQuarentena: novasTentativas,
+              ultimaTentativaEm: agora,
+              quarentenaEsgotada: true,
+              motivoPublicacao: 'Quarentena esgotada após 5 tentativas — requer revisão manual'
+            });
+            console.log(`      ❌ Quarentena esgotada (${novasTentativas}/5)`);
+          } else {
+            const backoffMin = [30, 120, 360, 720, 1440][novasTentativas] || 1440;
+            const proximaTentativa = new Date(agora.getTime() + backoffMin * 60 * 1000);
+            await doc.ref.update({
+              tentativasQuarentena: novasTentativas,
+              ultimaTentativaEm: agora,
+              proximaTentativaEm: proximaTentativa
+            });
+            console.log(`      ⏳ Falhou — próxima tentativa em ${backoffMin}min`);
+          }
+        }
+      } catch (err) {
+        console.error(`      💥 Erro no reprocessamento: ${err.message}`);
+      }
+    }
+
+    console.log(`\n   📊 Recuperadas: ${recuperadas.length}`);
+  } catch (err) {
+    console.error(`❌ Erro ao verificar quarentena: ${err.message}`);
+  }
+
+  return recuperadas;
+}
+
+// ============================================================
 // COLETA PRINCIPAL
 // ============================================================
 
 async function coletarNoticias() {
 
-  console.log('📡 Iniciando Monitor de Impactos v4.2...');
+  console.log('📡 Iniciando Monitor de Impactos v4.3...');
 
   if (getApps().length === 0) initializeApp();
   const db = getFirestore();
@@ -1611,8 +1781,20 @@ async function coletarNoticias() {
   let total = 0;
   const noticiasCriticas = [];
 
+  // A2 — reprocessar quarentena ANTES da coleta
+  const recuperadas = await reprocessarQuarentena(db);
+
+  for (const r of recuperadas) {
+    const deveAlertar =
+      r.score >= SCORE_ALERTA ||
+      r.severidadeCritica === true ||
+      r.riscoAlto === true;
+    if (deveAlertar) {
+      noticiasCriticas.push(r);
+    }
+  }
+
   // Circuit breaker: para de chamar IA depois de N erros consecutivos.
-  // Evita amplificar rate limit e desperdiçar tempo de Actions.
   let iaErrosConsecutivos = 0;
   const MAX_IA_ERROS_CONSECUTIVOS = 3;
   let iaCircuitAberto = false;
@@ -1716,7 +1898,6 @@ async function coletarNoticias() {
         console.log(`   🎯 Âncoras: ${analise.ancoras.join(', ') || '—'}`);
         console.log(`   🏷️ Categoria Final: ${categoria}`);
 
-        // Atualiza análise com resultado da IA
         analise.score = scoreFinal;
         if (scoreFinal >= 85) nivelFinal = 'CRÍTICO';
         else if (scoreFinal >= 70) nivelFinal = 'ALTO';
@@ -1729,7 +1910,6 @@ async function coletarNoticias() {
         // ----------------------------------------------------------
         let decisao;
         if (iaFalhou) {
-          // IA falhou → quarentena, não publica nem descarta
           decisao = {
             status: 'painel_interno',
             motivo: 'IA falhou (429/400/timeout) — quarentena para reprocessamento',
@@ -1750,9 +1930,15 @@ async function coletarNoticias() {
           continue;
         }
 
+        // A2 — dedup diferenciando quarentena
         const existing = await db.collection('noticias').where('link', '==', link).get();
         if (!existing.empty) {
-          console.log('   ⏭️ Duplicada');
+          const existingData = existing.docs[0].data();
+          if (existingData.iaFalhou) {
+            console.log('   ⏭️ Já em quarentena (será reprocessada em run futuro)');
+          } else {
+            console.log('   ⏭️ Duplicada');
+          }
           continue;
         }
 
@@ -1761,7 +1947,6 @@ async function coletarNoticias() {
           localizacao = await geocodificar(analise.localidade);
         }
 
-        // Detecta palavras-chave encontradas (compat com site)
         const palavrasEncontradas = [];
         for (const [tema, config] of Object.entries(EVENTOS_OPERACIONAIS)) {
           for (const p of config.palavras) {
@@ -1778,7 +1963,6 @@ async function coletarNoticias() {
           fonte: fonte.nome,
           categoria,
 
-          // CAMPOS DE DECISÃO
           statusPublicacao: decisao.status,
           motivoPublicacao: decisao.motivo,
           limiarUsado: decisao.limiarUsado,
@@ -1786,7 +1970,6 @@ async function coletarNoticias() {
           riscoAlto: decisao.riscoAlto || false,
           iaFalhou: decisao.iaFalhou || false,
 
-          // SCORE E ANÁLISE
           score: analise.score,
           nivel: analise.nivel,
           ancoras: analise.ancoras,
@@ -1797,16 +1980,21 @@ async function coletarNoticias() {
           rodovia: analise.rodovia || null,
           localizacao,
 
-          // COMPATIBILIDADE COM O SITE
           lidaPor: [],
           reacoes: { '👍': 0, '⚠️': 0, '🔥': 0 },
           palavrasChaveEncontradas: palavrasEncontradas.length > 0 ? palavrasEncontradas : ['geral'],
 
-          // DATAS
           dataPublicacao: dataPub,
           dataColeta: new Date(),
           dataExpiracao: calcularDataExpiracao(categoria, decisao.severidadeCritica)
         };
+
+        // A2 — campos de quarentena quando iaFalhou
+        if (decisao.iaFalhou) {
+          noticia.tentativasQuarentena = 0;
+          noticia.proximaTentativaEm = new Date(Date.now() + 30 * 60 * 1000);
+          noticia.ultimaTentativaEm = new Date();
+        }
 
         await db.collection('noticias').add(noticia);
         total++;
@@ -1851,5 +2039,6 @@ module.exports = {
   decidirPublicacao,
   normalizar,
   ehPepsico,
-  validarHardRulesReaplicadas
+  validarHardRulesReaplicadas,
+  reprocessarQuarentena
 };
