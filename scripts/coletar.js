@@ -2354,15 +2354,17 @@ async function coletarNoticias() {
 // EXECUÇÃO
 // ============================================================
 
-coletarNoticias()
-  .then(() => {
-    console.log('🏁 Coleta finalizada.');
-    process.exit(0);
-  })
-  .catch(err => {
-    console.error('💥 Erro na coleta:', err);
-    process.exit(1);
-  });
+if (require.main === module) {
+  coletarNoticias()
+    .then(() => {
+      console.log('🏁 Coleta finalizada.');
+      process.exit(0);
+    })
+    .catch(err => {
+      console.error('💥 Erro na coleta:', err);
+      process.exit(1);
+    });
+}
 
 module.exports = {
   coletarNoticias,
