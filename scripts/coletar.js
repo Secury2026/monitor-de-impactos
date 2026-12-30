@@ -2376,4 +2376,5 @@ module.exports = {
   validarHardRulesReaplicadas,
   reprocessarQuarentena,
   calcularScoreFonteOficial
+  deveDescartarAntesDeIA
 };
