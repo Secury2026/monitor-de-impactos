@@ -58,6 +58,7 @@ function createQueueRepository(db, options = {}) {
         status: "pending",
         attempts: 0,
         createdAt: item.createdAt || new Date(),
+        availableAt: item.availableAt || new Date(),
         updatedAt: new Date()
       });
     });
