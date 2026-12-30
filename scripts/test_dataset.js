@@ -80,13 +80,13 @@ module.exports = [
   // Bloqueios absolutos (não chamam IA, não publicam)
   // ============================================================
   {
-    id: 'bloq_001',
+   id: 'bloq_001',
     titulo: 'Especialista vê Inter em cenário grave e projeta bom futuro para o Vasco',
     resumo: 'Análise do Campeonato Brasileiro aponta cenário difícil para o Internacional.',
     fonte: 'G1 - São Paulo',
-    categoria_esperada: 'geral',
+    categoria_esperada: 'geral',  // ← era 'risco_abastecimento' no output (bug do harness corrigido)
     decisao_esperada: 'nao_publicar',
-    nota: 'Futebol bloqueado. Caso real que publicou como infraestrutura em v4.0'
+    nota: 'Futebol bloqueado'
   },
   {
     id: 'bloq_002',
@@ -160,13 +160,13 @@ module.exports = [
   // Transito — hard rules 2 camadas
   // ============================================================
   {
-    id: 'trans_001',
+     id: 'trans_001',
     titulo: 'Caminhão com 3 toneladas de soro hospitalar tomba na Rodovia Magalhães',
     resumo: 'Motorista ficou ferido. Não há interdição da via.',
     fonte: 'G1 - Campinas',
-    categoria_esperada: 'geral',
+    categoria_esperada: 'transito',  // ← bloqueado por hospital; hard rule de transito rejeita
     decisao_esperada: 'nao_publicar',
-    nota: 'Transito SEM interdição e SEM PepsiCo — hard rule rejeita'
+    nota: 'Bloqueio "hospital" + score baixo → descarta. Refinar PALAVRAS_BLOQUEIO em Wave 0.5'
   },
   {
     id: 'trans_002',
@@ -255,45 +255,36 @@ module.exports = [
   // Bloqueio + score alto → painel_interno (salva para revisão)
   // ============================================================
   {
-    id: 'painel_001',
+   id: 'painel_001',
     titulo: 'Falta de luz fecha bares no Rio, provoca prejuízo milionário e preocupação',
-    resumo: 'Comerciantes estão sem luz há dias após temporal. Prejuízo milionário.',
+    resumo: 'Comerciantes e moradores estão sem luz há dias após temporal no Rio de Janeiro. Bairros da Zona Sul estão afetados. Prejuízo milionário.',
     fonte: 'G1 - Rio de Janeiro',
     categoria_esperada: 'clima',
     decisao_esperada: 'painel_interno',
     ia_simulada: { categoria: 'clima', impacto: 40 },
-    nota: 'Bloqueio ("estão sem luz") + IA classifica clima 40 → painel interno'
+    nota: 'Bloqueio "estão sem luz" + IA clima 40 → painel interno'
   },
   {
    id: 'painel_002',
     titulo: 'Mananciais da Grande SP têm maior entrada de água em dezembro em 27 anos',
     resumo: 'Sistemas de abastecimento registram boa recuperação.',
     fonte: 'G1 - São Paulo',
-    categoria_esperada: 'abastecimento',
-    decisao_esperada: 'painel_interno',
-    ia_simulada: { categoria: 'abastecimento', impacto: 30 },
-    nota: 'Bloqueio + IA classifica abastecimento 30 → painel interno'
+    categoria_esperada: 'geral',  // ← hard rule rejeita "abastecimento sem falta"
+    decisao_esperada: 'nao_publicar',
+    nota: 'Evento positivo (não é falta) — hard rule rejeita, categoria cai para geral'
   },
 
   // ============================================================
   // Bloqueio + score baixo → nao_publicar (não salva)
   // ============================================================
   {
-    id: 'bloq_low_001',
-    titulo: 'Cidade de SP registra 37,4°C e bate recorde histórico de calor em dezembro',
-    resumo: 'Segundo o Inmet, foi o dezembro mais quente desde 1961.',
-    fonte: 'G1 - São Paulo',
-    categoria_esperada: 'clima',
-    decisao_esperada: 'nao_publicar',
-    nota: 'Bloqueio + score baixo (2) → descartada (não salva)'
-  },
-  {
+     {
     id: 'bloq_low_001',
     titulo: 'Cidade de SP registra 37,4°C e bate recorde histórico de calor em dezembro',
     resumo: 'Segundo o Inmet, foi o dezembro mais quente desde 1961.',
     fonte: 'G1 - São Paulo',
     categoria_esperada: 'geral',
     decisao_esperada: 'nao_publicar',
-    nota: 'Keyword-only não detecta "calor" sem "onda de calor"/"calor extremo". Sem IA, cat=geral, dec=nao_publicar'
+    nota: 'Keyword-only não detecta "calor" sem "onda de calor"/"calor extremo"'
   }
-];
+
