@@ -160,8 +160,6 @@ const PALAVRAS_BLOQUEIO = [
   'disse que', 'afirmou que', 'declarou',
   'segundo dados', 'de acordo com dados',
 
-  'japão', 'japao', 'eua', 'irã', 'ira', 'flórida', 'florida', 'rússia', 'russia',
-  'ucrânia', 'ucrania', 'israel', 'china',
 
   'aves', 'pássaros', 'passaros', 'animais', 'enem', 'fórmula 1', 'formula 1', 'gp de',
   'racha', 'aposta', 'loteria', 'mega-sena', 'lotofácil', 'lotofacil',
@@ -670,7 +668,15 @@ function calcularRelevancia(titulo, resumo, fonte) {
       motivos.push(`âncora: ${tema} (${palavrasQueBateram.slice(0, 2).join(', ')})`);
     }
   }
+  // Fix C (Round 2): países/regiões usam word boundary
+  // (evita "interdita" casar com "ira" do Irã)
+  const PAISES_REGEX = /\b(japao|japão|eua|ira|irã|florida|flórida|russia|rússia|ucrania|ucrânia|israel|china)\b/i;
 
+  if (PAISES_REGEX.test(`${titulo} ${resumo}`.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''))) {
+    score -= 60;
+    bloqueadoPorPalavraChave = true;
+    motivos.push('bloqueio: país/região (word boundary)');
+  }
   const contextos = {
     via: [
       'rodovia', 'avenida', 'rua', 'pista', 'estrada',
@@ -870,7 +876,17 @@ function determinarCategoria(analise, texto) {
     'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
   ].some(t => t2.includes(normalizar(t)));
 
-  const interditouVia = verboBloqueio && termoVia;
+  // Fix A (Round 2): detectar negação — "não há interdição", "não foi interditada"
+  const negacaoInterdicao = [
+    'nao ha interdicao', 'nao houve interdicao',
+    'nao foi interditada', 'nao foi interditado',
+    'nao esta interditada', 'nao esta interditado',
+    'sem interdicao', 'sem interdição',
+    'nao ha bloqueio', 'sem bloqueio',
+    'via nao foi interditada', 'pista nao foi interditada'
+  ].some(t => t2.includes(normalizar(t)));
+
+  const interditouVia = verboBloqueio && termoVia && !negacaoInterdicao;
 
   const transitoTier1 = [
     'interdição total', 'interdição parcial',
@@ -1049,8 +1065,20 @@ function determinarCategoria(analise, texto) {
     return 'clima';
   }
 
+    // Fix B (Round 2): infraestrutura tem precedência sobre transito
+  // quando há evidência específica de infraestrutura
+  const temEvidenciaInfraEspecifica = [
+    'ponte interditada', 'ponte desabou', 'queda de ponte',
+    'rompimento de barragem', 'barragem rompeu',
+    'desabamento de estrutura', 'vazamento de gas',
+    'vazamento de agua', 'explosao em'
+  ].some(t => t2.includes(normalizar(t)));
+
+  if (temEvidenciaInfraEspecifica && pontos.infraestrutura > 0) {
+    return 'infraestrutura';
+  }
+
   return melhor;
-}
 
 // ============================================================
 // SEVERIDADE CRÍTICA
@@ -1130,7 +1158,17 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
       'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
     ]);
 
-    const interditouVia = verboBloqueio && termoVia;
+     // Fix A (Round 2): detectar negação — "não há interdição", "não foi interditada"
+  const negacaoInterdicao = [
+    'nao ha interdicao', 'nao houve interdicao',
+    'nao foi interditada', 'nao foi interditado',
+    'nao esta interditada', 'nao esta interditado',
+    'sem interdicao', 'sem interdição',
+    'nao ha bloqueio', 'sem bloqueio',
+    'via nao foi interditada', 'pista nao foi interditada'
+  ].some(t => t2.includes(normalizar(t)));
+
+  const interditouVia = verboBloqueio && termoVia && !negacaoInterdicao;
 
     const transitoTier1 = tem([
       'interdição total', 'interdição parcial',
