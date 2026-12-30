@@ -971,4 +971,885 @@ function determinarCategoria(analise, texto) {
     'desabamento de estrutura', 'queda de torre', 'queda de poste'
   ].some(t => t2.includes(normalizar(t)));
 
-  if (pontos.in
+  if (pontos.infraestrutura > 0 && !infraReal) {
+    pontos.infraestrutura = 0;
+  }
+
+  // ---------------- CLIMA SEM VIA VIRA PAINEL INTERNO ----------------
+  const temViaReal = [
+    'rodovia', 'avenida', 'rua', 'pista', 'estrada', 'via',
+    'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
+  ].some(t => t2.includes(normalizar(t)));
+
+  const ehPrevisaoOuAlerta = [
+    'previsão', 'previsao', 'alerta', 'aviso', 'defesa civil'
+  ].some(t => t2.includes(normalizar(t)));
+
+  if (pontos.clima > 0 && !temViaReal && !ehPrevisaoOuAlerta) {
+    pontos.clima = 0;
+  }
+
+  // ---------------- SE NADA CONFIRMOU, VAI PRA 'GERAL' ----------------
+  const temAlgumaCategoria = Object.values(pontos).some(p => p > 0);
+  if (!temAlgumaCategoria) {
+    return 'geral';
+  }
+
+  // ----------------------------------------------------------
+  // 4. ESCOLHE VENCEDOR
+  // ----------------------------------------------------------
+  let melhor = 'geral';
+  let maior = 0;
+  for (const cat in pontos) {
+    if (pontos[cat] > maior) {
+      maior = pontos[cat];
+      melhor = cat;
+    }
+  }
+  if (maior === 0) return 'geral';
+
+  // Desempates
+  if (pontos.abastecimento > 0 && pontos.abastecimento >= maior - 3) {
+    return 'abastecimento';
+  }
+
+  if (pontos.clima > 0 && pontos.clima >= maior - 3 &&
+      pontos.clima >= pontos.transito - 3 && pontos.clima >= pontos.policial - 3) {
+    return 'clima';
+  }
+
+  return melhor;
+}
+
+// ============================================================
+// DETECTAR SEVERIDADE CRÍTICA
+// ============================================================
+
+function detectarSeveridadeCritica(texto, analise) {
+  if (analise.nivel === 'CRÍTICO') return true;
+  if (analise.baixaUtilidade && analise.baixaUtilidade.length > 0) return false;
+  return TERMOS_SEVERIDADE_CRITICA.some(t => texto.includes(normalizar(t)));
+}
+
+// ============================================================
+// A1 — HARD RULES REAPLICADAS DEPOIS DA IA
+// ============================================================
+// Garante que a IA não sobrescreva restrições determinísticas.
+// Recebe a categoria sugerida pela IA e o texto normalizado.
+// Retorna { ok: true, motivo: null } ou { ok: false, motivo: '...' }.
+function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
+  const cat = (categoriaIA || '').toLowerCase();
+  const tem = (arr) => arr.some(t => t2.includes(normalizar(t)));
+
+  if (cat === 'irrelevante' || cat === 'geral') {
+    return { ok: true, motivo: null };
+  }
+
+  // ---------------- CLIMA ----------------
+  if (cat === 'clima') {
+    const climaEmCurso = tem([
+      'chuva forte', 'temporal', 'tempestade', 'vendaval',
+      'alagamento em', 'alagou em', 'enchente em', 'inundacao em', 'inundação em',
+      'deslizamento em', 'desmoronamento em', 'transbordamento',
+      'granizo', 'ciclone', 'tornado', 'furacão', 'furacao',
+      'alerta meteorológico', 'alerta meteorologico',
+      'alerta de chuva', 'alerta de tempestade',
+      'aviso de tempestade', 'aviso meteorológico', 'aviso meteorologico',
+      'defesa civil alerta', 'defesa civil emite'
+    ]);
+
+    const climaPrevisto = tem([
+      'previsão de chuva', 'previsao de chuva',
+      'previsão do tempo', 'previsao do tempo',
+      'previsão de temporal', 'previsao de temporal',
+      'previsão de tempestade', 'previsao de tempestade',
+      'pode chover forte', 'chuvas previstas',
+      'risco de temporal', 'risco de chuva',
+      'frente fria chega', 'massa de ar frio',
+      'onda de calor', 'onda de frio'
+    ]);
+
+    const temViaReal = tem([
+      'rodovia', 'avenida', 'rua', 'pista', 'estrada', 'via',
+      'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
+    ]);
+
+    const ehPrevisaoOuAlerta = tem([
+      'previsão', 'previsao', 'alerta', 'aviso', 'defesa civil'
+    ]);
+
+    if (!climaEmCurso && !climaPrevisto) {
+      return { ok: false, motivo: 'clima sem evidência de evento/aviso' };
+    }
+    if (!temViaReal && !ehPrevisaoOuAlerta) {
+      return { ok: false, motivo: 'clima sem via ou alerta oficial' };
+    }
+    return { ok: true, motivo: null };
+  }
+
+  // ---------------- TRANSIÇÃO ----------------
+  if (cat === 'transito') {
+    const verboBloqueio = tem([
+      'interdição', 'interdicao', 'interditado', 'interditada',
+      'interditou', 'interdita',
+      'bloqueio', 'bloqueado', 'bloqueada', 'bloqueou', 'bloqueia',
+      'fechado', 'fechada', 'fechou', 'fecha'
+    ]);
+
+    const termoVia = tem([
+      'via', 'rodovia', 'pista', 'avenida', 'rua', 'estrada',
+      'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
+    ]);
+
+    const interditouVia = verboBloqueio && termoVia;
+
+    const transitoTier1 = tem([
+      'interdição total', 'interdição parcial',
+      'interdicao total', 'interdicao parcial',
+      'via interditada', 'rodovia interditada', 'pista interditada',
+      'avenida interditada', 'rua interditada',
+      'via bloqueada', 'rodovia bloqueada', 'pista bloqueada',
+      'bloqueio de pista', 'pista fechada', 'pista bloqueada',
+      'faixa bloqueada', 'faixa interditada',
+      'rodovia fechada', 'avenida fechada', 'rua fechada',
+      'trânsito parado', 'transito parado',
+      'trânsito bloqueado', 'transito bloqueado',
+      'trânsito interditado', 'transito interditado',
+      'congestionamento intenso', 'congestionamento severo',
+      'engavetamento'
+    ]) || interditouVia;
+
+    const transitoPrevisto = tem([
+      'rodovia será interditada', 'rodovia sera interditada',
+      'avenida será interditada', 'avenida sera interditada',
+      'obra na rodovia', 'obras na rodovia',
+      'interdição programada', 'interdicao programada',
+      'interdição prevista', 'interdicao prevista',
+      'bloqueio programado'
+    ]);
+
+    const pepsicoEnvolvida = ehPepsico(t2);
+
+    const morteEmAcidente = tem([
+      'morre em acidente', 'morreu em acidente',
+      'morte em acidente', 'mortes em acidente',
+      'morre após acidente', 'morreu após acidente',
+      'morre em colisão', 'morreu em colisão',
+      'morre em capotamento', 'morreu em capotamento',
+      'morre em tombamento', 'morreu em tombamento',
+      'morre em batida', 'morreu em batida',
+      'morre atropelado', 'morreu atropelado',
+      'vítima fatal', 'vitima fatal',
+      'vítimas fatais', 'vitimas fatais'
+    ]);
+
+    if (morteEmAcidente && !pepsicoEnvolvida && !transitoTier1) {
+      return { ok: false, motivo: 'morte em acidente sem PepsiCo nem interdição de via' };
+    }
+
+    if (!pepsicoEnvolvida && !transitoTier1 && !transitoPrevisto) {
+      return { ok: false, motivo: 'transito sem interdição explícita de via nem PepsiCo' };
+    }
+
+    return { ok: true, motivo: null };
+  }
+
+  // ---------------- GREVE ----------------
+  if (cat === 'greve') {
+    const greveEmCurso = tem([
+      'greve em andamento', 'greve começou', 'greve comecou',
+      'greve geral', 'greve de caminhoneiros', 'greve dos caminhoneiros',
+      'greve em fábrica', 'greve em fabrica', 'greve em indústria', 'greve em industria',
+      'greve no transporte',
+      'paralisação de caminhoneiros', 'paralisacao de caminhoneiros',
+      'paralisação de transporte', 'paralisacao de transporte',
+      'piquete', 'caminhoneiros bloqueiam', 'caminhoneiros fecham',
+      'caminhoneiros paralisam'
+    ]);
+
+    const grevePrevista = tem([
+      'greve pode começar', 'greve pode comecar',
+      'greve prevista', 'greve programada', 'aviso de greve',
+      'ameaça de greve', 'ameaca de greve',
+      'caminhoneiros ameaçam', 'caminhoneiros ameacam',
+      'caminhoneiros podem parar', 'caminhoneiros planejam',
+      'caminhoneiros articulam', 'caminhoneiros preparam',
+      'paralisação prevista', 'paralisacao prevista',
+      'paralisação dos caminhoneiros', 'paralisacao dos caminhoneiros',
+      'sindicato ameaça', 'sindicato ameaca', 'sindicato convoca',
+      'risco de greve', 'risco de paralisação', 'risco de paralisacao',
+      'assembleia para decidir', 'assembleia decide sobre greve',
+      'locautes', 'estado de greve'
+    ]);
+
+    if (!greveEmCurso && !grevePrevista) {
+      return { ok: false, motivo: 'greve sem evidência de evento/ameaça' };
+    }
+    return { ok: true, motivo: null };
+  }
+
+  // ---------------- ABASTECIMENTO ----------------
+  if (cat === 'abastecimento') {
+    const abastecimentoEmCurso = tem([
+      'falta de combustível', 'falta de combustivel',
+      'falta de água', 'falta de agua',
+      'posto sem combustível', 'posto sem combustivel',
+      'crise de combustível', 'crise de combustivel',
+      'crise hídrica', 'crise hidrica',
+      'desabastecimento'
+    ]);
+
+    const abastecimentoPrevisto = tem([
+      'risco de falta de combustível', 'risco de falta de combustivel',
+      'risco de falta de água', 'risco de falta de agua',
+      'pode faltar combustível', 'pode faltar combustivel',
+      'pode faltar água', 'pode faltar agua',
+      'pode faltar diesel', 'pode faltar gasolina',
+      'pode faltar energia', 'pode faltar luz',
+      'risco de racionamento', 'racionamento pode',
+      'risco de apagão', 'risco de apagao',
+      'risco de desabastecimento',
+      'reservatório em nível crítico', 'reservatorio em nivel critico',
+      'reservatório no limite', 'reservatorio no limite',
+      'bandeira vermelha'
+    ]);
+
+    if (!abastecimentoEmCurso && !abastecimentoPrevisto) {
+      return { ok: false, motivo: 'abastecimento sem evidência de falta/risco' };
+    }
+    return { ok: true, motivo: null };
+  }
+
+  // ---------------- POLICIAL ----------------
+  if (cat === 'policial') {
+    const policialReal = tem([
+      'roubo de carga', 'carga roubada', 'furto de carga',
+      'assalto a caminhão', 'assalto a caminhao',
+      'assalto a carreta', 'roubo de caminhão', 'roubo de caminhao',
+      'roubo de carreta',
+      'facção', 'faccao', 'milícia', 'milicia', 'pcc', 'comando vermelho',
+      'guerra do tráfico', 'guerra do trafico',
+      'domínio de comunidade', 'dominio de comunidade',
+      'operação policial em comunidade', 'operacao policial em comunidade',
+      'operação em comunidade', 'operacao em comunidade',
+      'toque de recolher',
+      'ônibus queimado', 'onibus queimado',
+      'arrastão em', 'arrastao em'
+    ]);
+
+    if (!policialReal) {
+      return { ok: false, motivo: 'policial sem evidência real de risco operacional' };
+    }
+    return { ok: true, motivo: null };
+  }
+
+  // ---------------- INFRAESTRUTURA ----------------
+  if (cat === 'infraestrutura') {
+    const infraReal = tem([
+      'falta de energia', 'apagão', 'apagao',
+      'queda de energia', 'interrupção de energia', 'interrupcao de energia',
+      'queda de ponte', 'ponte interditada', 'ponte desabou',
+      'rompimento de barragem', 'barragem rompeu',
+      'explosão em', 'explosao em',
+      'vazamento de gás', 'vazamento de gas',
+      'vazamento de produto químico', 'vazamento de produto quimico',
+      'desabamento de estrutura', 'queda de torre', 'queda de poste'
+    ]);
+
+    if (!infraReal) {
+      return { ok: false, motivo: 'infraestrutura sem evidência real' };
+    }
+    return { ok: true, motivo: null };
+  }
+
+  return { ok: true, motivo: null };
+}
+
+// ============================================================
+// DECIDIR PUBLICAÇÃO
+// ============================================================
+
+function decidirPublicacao(texto, analise, categoria, fonte) {
+  const cat = (categoria || 'geral').toLowerCase();
+  const limiar = LIMIARES_POR_CATEGORIA[cat] ?? LIMIARES_POR_CATEGORIA.padrao;
+  const fonteNorm = normalizar(fonte);
+  const fonteOficial = FONTES_OFICIAIS.some(f => fonteNorm.includes(normalizar(f)));
+  const severidadeCritica = detectarSeveridadeCritica(texto, analise);
+  const riscoAlto = (cat === 'policial' && ehLocalidadeRJ(analise.localidade));
+
+  // Regra de contexto: sem operacionalReal não sobe
+  if (!analise.operacionalReal && !fonteOficial && !severidadeCritica && !riscoAlto) {
+    if (analise.score >= LIMIAR_PAINEL_INTERNO) {
+      return {
+        status: 'painel_interno',
+        motivo: 'Sem contexto operacional — fica no painel interno.',
+        limiarUsado: LIMIAR_PAINEL_INTERNO,
+        severidadeCritica,
+        riscoAlto
+      };
+    }
+    return {
+      status: 'nao_publicar',
+      motivo: 'Sem âncora ou contexto operacional.',
+      limiarUsado: limiar,
+      severidadeCritica,
+      riscoAlto
+    };
+  }
+
+  // 1. Regra normal
+  if (analise.score >= limiar) {
+    return {
+      status: 'publicar',
+      motivo: `Score ${analise.score} >= limiar ${limiar} (${cat}).`,
+      limiarUsado: limiar,
+      severidadeCritica,
+      riscoAlto
+    };
+  }
+
+  // 2. Exceção para evento crítico
+  if (severidadeCritica && analise.score >= LIMIAR_EXCECAO_CRITICA) {
+    return {
+      status: 'publicar_atencao',
+      motivo: `Evento crítico com score ${analise.score}.`,
+      limiarUsado: LIMIAR_EXCECAO_CRITICA,
+      severidadeCritica,
+      riscoAlto
+    };
+  }
+
+  // 3. Fonte oficial
+  if (fonteOficial && analise.score >= LIMIAR_FONTE_OFICIAL) {
+    return {
+      status: 'publicar_atencao',
+      motivo: `Fonte oficial "${fonte}" com score ${analise.score}.`,
+      limiarUsado: LIMIAR_FONTE_OFICIAL,
+      severidadeCritica,
+      riscoAlto
+    };
+  }
+
+  // 4. Risco alto (policial RJ)
+  if (riscoAlto && analise.score >= LIMIAR_EXCECAO_CRITICA) {
+    return {
+      status: 'publicar_atencao',
+      motivo: `Policial no RJ — risco alto pra operação.`,
+      limiarUsado: LIMIAR_EXCECAO_CRITICA,
+      severidadeCritica,
+      riscoAlto
+    };
+  }
+
+  // 5. Painel interno
+  if (analise.score >= LIMIAR_PAINEL_INTERNO) {
+    return {
+      status: 'painel_interno',
+      motivo: `Score ${analise.score} abaixo do limiar público.`,
+      limiarUsado: LIMIAR_PAINEL_INTERNO,
+      severidadeCritica,
+      riscoAlto
+    };
+  }
+
+  // 6. Não publicar
+  return {
+    status: 'nao_publicar',
+    motivo: `Score ${analise.score} abaixo de todos os limiares.`,
+    limiarUsado: limiar,
+    severidadeCritica,
+    riscoAlto
+  };
+}
+
+// ============================================================
+// GEOCODIFICAÇÃO
+// ============================================================
+
+async function geocodificar(cidade) {
+  try {
+    const response = await axios.get('https://nominatim.openstreetmap.org/search', {
+      params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.2' },
+      timeout: 10000
+    });
+    if (response.data && response.data.length > 0) {
+      return {
+        lat: parseFloat(response.data[0].lat),
+        lng: parseFloat(response.data[0].lon),
+        cidade: response.data[0].display_name
+      };
+    }
+  } catch (error) {
+    console.log(`⚠️ Erro ao geocodificar "${cidade}":`, error.message);
+  }
+  return null;
+}
+
+// ============================================================
+// EXPIRAÇÃO
+// ============================================================
+
+function calcularDataExpiracao(categoria, severidadeCritica) {
+  const agora = new Date();
+  const expira = new Date(agora);
+
+  let dias = DIAS_PADRAO;
+  if (categoria === 'greve') dias = 20;
+  else if (categoria === 'policial' || categoria === 'transito') dias = 15;
+  else if (categoria === 'clima') dias = 7;
+  if (severidadeCritica) dias = Math.max(dias, 15);
+
+  expira.setDate(expira.getDate() + dias);
+  return expira;
+}
+
+// ============================================================
+// ENVIAR RESUMO POR E-MAIL
+// ============================================================
+
+async function enviarResumo(noticiasCriticas) {
+
+  if (noticiasCriticas.length === 0) {
+    console.log('📧 Nenhuma notícia de alto impacto.');
+    return;
+  }
+
+  if (!resend) {
+    console.error('❌ E-mail não enviado: RESEND_API_KEY não configurada.');
+    return;
+  }
+
+  const dataHora = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const total = noticiasCriticas.length;
+
+  const contagemCategorias = {};
+  for (const noticia of noticiasCriticas) {
+    const categoria = noticia.categoria || 'geral';
+    contagemCategorias[categoria] = (contagemCategorias[categoria] || 0) + 1;
+  }
+
+  const emojis = {
+    clima: '🌧️', policial: '🚔', transito: '🚧',
+    greve: '🚛', infraestrutura: '🏗️', abastecimento: '⛽', geral: '📌'
+  };
+
+  let listaCategorias = '';
+  for (const [categoria, quantidade] of Object.entries(contagemCategorias)) {
+    const emoji = emojis[categoria] || '📌';
+    listaCategorias += `<li><strong>${emoji} ${categoria}</strong>: ${quantidade}</li>`;
+  }
+
+  const linkSite = 'https://secury2026.github.io/monitor-de-impactos/';
+  const assunto = `🚨 ${total} alerta(s) operacional(is) - Monitor PepsiCo`;
+
+  const mensagemHtml = `
+    <h2 style="color:#003da5;">🚛 Monitor de Impactos - PepsiCo</h2>
+    <p><strong>Data/Hora:</strong> ${dataHora}</p>
+    <p style="font-size:1.3rem;"><strong>📊 Total de alertas:</strong> ${total}</p>
+    <div style="background:#eef2f6; padding:12px; border-radius:8px; margin:12px 0;">
+      <h4 style="margin:0;">📋 Resumo por categoria</h4>
+      <ul style="margin:8px 0 0 0; padding-left:20px;">${listaCategorias}</ul>
+    </div>
+    <p style="margin:16px 0;">
+      <a href="${linkSite}" target="_blank"
+         style="background:#003da5; color:white; padding:10px 20px; border-radius:8px; text-decoration:none; font-weight:bold;">
+        🔍 Ver no Monitor
+      </a>
+    </p>
+    <hr style="margin:24px 0; border:none; border-top:1px solid #e2e6ee;">
+    <p style="color:#6b7a93; font-size:0.8rem;">Enviado automaticamente pelo Monitor de Impactos.</p>
+  `;
+
+  try {
+    for (const destinatario of EMAIL_DESTINATARIOS) {
+      const resultado = await resend.emails.send({
+        from: EMAIL_REMETENTE,
+        to: [destinatario],
+        subject: assunto,
+        html: mensagemHtml
+      });
+      if (resultado.error) {
+        console.error(`❌ Erro ao enviar para ${destinatario}:`, resultado.error.message);
+      } else {
+        console.log(`📧 Alerta enviado para ${destinatario} (${total} notícias)`);
+      }
+    }
+  } catch (error) {
+    console.error('❌ Erro no envio:', error.message);
+  }
+}
+
+// ============================================================
+// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — PROMPT V2
+// ============================================================
+
+async function analisarNoticiaComIA(titulo, resumo) {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) return null;
+
+  try {
+    const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+      model: 'openai/gpt-oss-20b',
+      messages: [
+        {
+          role: 'system',
+          content: `Você é um analista de risco logístico da PepsiCo. Classifica notícias por RISCO FUTURO ou IMPACTO ATUAL em rotas, entregas, CD/fábrica, frota e segurança de funcionários.
+
+CATEGORIAS: clima, transito, greve, policial, infraestrutura, abastecimento, irrelevante.
+
+REGRA DA PERGUNTA ÚNICA (aplica primeiro):
+"Essa notícia bloqueia, muda ou põe em risco concreto uma rota, entrega, unidade ou funcionário da PepsiCo nas próximas 72h?"
+- Se NÃO → categoria="irrelevante", impacto=0, PARE.
+
+REGRAS DE ACIDENTE (OBRIGATÓRIO):
+1. Acidente com caminhão/carreta/ônibus SÓ é "transito" se a notícia disser EXPLICITAMENTE que a via foi INTERDITADA ou BLOQUEADA (rodovia, avenida, pista, rua).
+   - "Caminhão tomba e interdita a Rodovia X" → transito, impacto 70-90
+   - "Caminhão com soro tomba na Rodovia X" (sem menção a interdição) → irrelevante, impacto 0
+   - "Carreta capota na BR-XXX" (sem interdição) → irrelevante, impacto 0
+   - "Acidente com caminhão deixa trânsito lento" → transito, impacto 40-60
+   - "Acidente com caminhão" (sem interdição nem lentidão) → irrelevante
+2. Acidente de carro de passeio SEM bloqueio de via → irrelevante, sempre.
+
+REGRAS DE MORTE EM ACIDENTE (OBRIGATÓRIO):
+- Morte em acidente é SEMPRE "irrelevante", EXCETO se a notícia mencionar EXPLICITAMENTE:
+  * funcionário/colaborador/motorista/vendedor da PepsiCo
+  * veículo/caminhão/carreta da frota PepsiCo
+  * unidade/CD/fábrica da PepsiCo
+- Exemplos:
+  * "Motorista da PepsiCo morre em acidente na BR-XXX" → transito, impacto 85-100
+  * "Motociclista morre em acidente" → irrelevante
+  * "Caminhão da PepsiCo envolvido em colisão" → transito, impacto 80+
+
+REGRAS DE TRÂNSITO (além de acidentes):
+- "Via interditada", "rodovia fechada", "pista bloqueada" → transito, impacto 70+
+- "Obra na rodovia", "interdição programada" → transito, impacto 40-60
+- "Trânsito intenso", "fluxo lento" sem interdição → irrelevante
+
+REGRAS DE GREVE (crítico):
+- Greve/paralisação de CAMINHONEIROS, rodoviários, portuários, fábrica, transporte → greve, impacto 70+
+- Ameaça de greve, "pode começar", "assembleia decide" → greve, impacto 50-60
+- Greve JÁ ENCERRADA ("aceitam acordo", "greve acabou") → irrelevante
+
+REGRAS DE CLIMA:
+- Temporal, chuvas fortes, alagamento, deslizamento, granizo, vendaval → clima, impacto 70+
+- Alerta laranja/vermelho do INMET → clima, impacto 80+
+- "Previsão de chuva leve", "sol com nuvens" → irrelevante
+- Reportagem sobre estrago JÁ OCORRIDO (sem risco futuro) → irrelevante
+
+REGRAS DE POLICIAL:
+- Roubo de carga, facção/milícia, operação policial em comunidade, tiroteio com vítimas, ônibus/carro queimado, arrastão → policial, impacto 60-90
+- Crime isolado (homicídio doméstico, briga, assalto a pedestre), prisão de político → irrelevante
+
+REGRAS DE INFRAESTRUTURA:
+- Queda de energia em região industrial, apagão, ponte interditada, rompimento de barragem → infraestrutura, impacto 60+
+- "Nova estação de esgoto inaugurada" (evento positivo) → irrelevante
+
+REGRAS DE ABASTECIMENTO:
+- "Risco de racionamento", "reservatório em nível crítico", "risco de falta de combustível" → abastecimento, impacto 60+
+- "Moradores JÁ estão sem água/luz há dias" → irrelevante
+
+BLOQUEIO FORTE (irrelevante, impacto 0):
+- Futebol, política (deputado/senador/vereador), celebridade, moda, gastronomia, receita
+- Economia macro (dólar, bolsa, inflação), concursos
+- Previsão do tempo genérica (sol/nublado/chuva leve)
+- Artigos "como fazer", "dicas para", seguros
+- Crimes domésticos, feminicídios, brigas, discussões de trânsito
+
+IMPACTO (0-100):
+- 80-100: bloqueio total / greve ativa / risco direto confirmado
+- 60-79: interdição parcial / evento severo / previsão de risco alto
+- 40-59: risco confirmado / alerta oficial / obra programada
+- 20-39: relevância marginal
+- 0-19: irrelevante
+
+Responda APENAS JSON válido:
+{"categoria": "nome", "impacto": 0-100, "motivo": "frase curta citando rota/unidade/frota"}
+Se não conseguir, retorne: {"erro": "motivo"}`
+        },
+        {
+          role: 'user',
+          content: `Título: ${titulo}\nResumo: ${resumo}`
+        }
+      ],
+      temperature: 0.1,
+      response_format: { type: "json_object" }
+    }, {
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 10000
+    });
+
+    let content = response.data.choices[0].message.content;
+    content = content.replace(/```json/g, '').replace(/```/g, '').trim();
+
+    return JSON.parse(content);
+
+  } catch (error) {
+    console.log(`   ⚠️ Erro na IA: ${error.message}`);
+    if (error.response && error.response.data) {
+      console.log(`   Detalhe: ${JSON.stringify(error.response.data)}`);
+    }
+    return null;
+  }
+}
+
+// ============================================================
+// COLETA PRINCIPAL
+// ============================================================
+
+async function coletarNoticias() {
+
+  console.log('📡 Iniciando Monitor de Impactos v4.2...');
+
+  if (getApps().length === 0) initializeApp();
+  const db = getFirestore();
+  const parser = new Parser();
+
+  let total = 0;
+  const noticiasCriticas = [];
+
+  // Circuit breaker: para de chamar IA depois de N erros consecutivos.
+  // Evita amplificar rate limit e desperdiçar tempo de Actions.
+  let iaErrosConsecutivos = 0;
+  const MAX_IA_ERROS_CONSECUTIVOS = 3;
+  let iaCircuitAberto = false;
+
+  for (const fonte of FONTES) {
+    try {
+      console.log(`\n📡 ${fonte.nome}`);
+      const feed = await parser.parseURL(fonte.url);
+
+      for (const item of feed.items.slice(0, MAX_NOTICIAS_POR_FONTE)) {
+        const titulo = item.title || 'Sem título';
+        const resumo = item.contentSnippet || item.content || item.description || '';
+        const link = item.link || '#';
+        const dataPub = item.pubDate ? new Date(item.pubDate) : new Date();
+
+        // ----------------------------------------------------------
+        // FILTRO DE DATA: ignora notícias com mais de 48h
+        // ----------------------------------------------------------
+        const agora = new Date();
+        const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
+
+        if (idadeHoras > 48) {
+          console.log(`📰 ${titulo.slice(0, 70)}`);
+          console.log(`   ⏰ Antiga (${Math.round(idadeHoras)}h) — IGNORADA`);
+          continue;
+        }
+
+        // ----------------------------------------------------------
+        // PRÉ-FILTRO: descarta antes da IA (economiza RPD)
+        // ----------------------------------------------------------
+        if (deveDescartarAntesDeIA(titulo)) {
+          console.log(`📰 ${titulo.slice(0, 70)}`);
+          console.log(`   ⏭️ Pré-filtro — não gasta IA`);
+          continue;
+        }
+
+        console.log(`📰 ${titulo.slice(0, 70)}`);
+
+        const analise = calcularRelevancia(titulo, resumo, fonte.nome);
+        const textoCompleto = normalizar(`${titulo} ${resumo}`);
+        let categoria = determinarCategoria(analise, textoCompleto);
+        let scoreFinal = analise.score;
+        let nivelFinal = analise.nivel;
+        let iaFalhou = false;
+
+        // ----------------------------------------------------------
+        // IA — só chama se não foi bloqueada por palavra-chave
+        // ----------------------------------------------------------
+        if (!analise.bloqueadoPorPalavraChave) {
+
+          if (iaCircuitAberto) {
+            iaFalhou = true;
+            console.log(`   ⚡ Circuit breaker aberto — pulando IA, quarentena`);
+          } else {
+            const ia = await analisarNoticiaComIA(titulo, resumo);
+
+            if (ia) {
+              iaErrosConsecutivos = 0;
+
+              const categoriaIA = ia.categoria;
+              const scoreIA = ia.categoria === 'irrelevante' ? 0 : ia.impacto;
+
+              if (categoriaIA === 'irrelevante') {
+                categoria = 'irrelevante';
+                scoreFinal = 0;
+                analise.operacionalReal = false;
+                analise.motivos.push('IA declarou irrelevante — sobrescreve keyword');
+              } else {
+                const hard = validarHardRulesReaplicadas(categoriaIA, textoCompleto, analise);
+                if (!hard.ok) {
+                  categoria = 'geral';
+                  scoreFinal = 0;
+                  analise.operacionalReal = false;
+                  analise.motivos.push(`hard rule sobrepõe IA: ${hard.motivo}`);
+                } else {
+                  categoria = categoriaIA;
+                  scoreFinal = scoreIA;
+                  if (scoreFinal >= 40) {
+                    analise.operacionalReal = true;
+                    analise.motivos.push(`operacionalReal: IA confirmou (${categoriaIA}/${scoreFinal})`);
+                  }
+                }
+              }
+
+              console.log(`   🤖 IA: Categoria=${categoria} | Impacto=${scoreFinal} (${ia.motivo})`);
+            } else {
+              iaErrosConsecutivos++;
+              iaFalhou = true;
+
+              if (iaErrosConsecutivos >= MAX_IA_ERROS_CONSECUTIVOS) {
+                iaCircuitAberto = true;
+                console.log(`   ⚡ Circuit breaker aberto após ${iaErrosConsecutivos} erros`);
+              }
+
+              console.log(`   ⚠️ IA falhou — quarentena (painel_interno)`);
+            }
+          }
+        }
+
+        console.log(`   📊 Score Final: ${scoreFinal}/100`);
+        console.log(`   🎯 Âncoras: ${analise.ancoras.join(', ') || '—'}`);
+        console.log(`   🏷️ Categoria Final: ${categoria}`);
+
+        // Atualiza análise com resultado da IA
+        analise.score = scoreFinal;
+        if (scoreFinal >= 85) nivelFinal = 'CRÍTICO';
+        else if (scoreFinal >= 70) nivelFinal = 'ALTO';
+        else if (scoreFinal >= 40) nivelFinal = 'MONITORAR';
+        else nivelFinal = 'DESCARTAR';
+        analise.nivel = nivelFinal;
+
+        // ----------------------------------------------------------
+        // DECISÃO
+        // ----------------------------------------------------------
+        let decisao;
+        if (iaFalhou) {
+          // IA falhou → quarentena, não publica nem descarta
+          decisao = {
+            status: 'painel_interno',
+            motivo: 'IA falhou (429/400/timeout) — quarentena para reprocessamento',
+            limiarUsado: 0,
+            severidadeCritica: false,
+            riscoAlto: false,
+            iaFalhou: true
+          };
+        } else {
+          decisao = decidirPublicacao(textoCompleto, analise, categoria, fonte.nome);
+          decisao.iaFalhou = false;
+        }
+
+        console.log(`   🚦 ${decisao.status} — ${decisao.motivo}`);
+
+        if (decisao.status === 'nao_publicar') {
+          console.log('   ❌ DESCARTADA');
+          continue;
+        }
+
+        const existing = await db.collection('noticias').where('link', '==', link).get();
+        if (!existing.empty) {
+          console.log('   ⏭️ Duplicada');
+          continue;
+        }
+
+        let localizacao = null;
+        if (analise.localidade) {
+          localizacao = await geocodificar(analise.localidade);
+        }
+
+        // Detecta palavras-chave encontradas (compat com site)
+        const palavrasEncontradas = [];
+        for (const [tema, config] of Object.entries(EVENTOS_OPERACIONAIS)) {
+          for (const p of config.palavras) {
+            if (textoCompleto.includes(normalizar(p))) {
+              palavrasEncontradas.push(p);
+            }
+          }
+        }
+
+        const noticia = {
+          titulo,
+          resumo,
+          link,
+          fonte: fonte.nome,
+          categoria,
+
+          // CAMPOS DE DECISÃO
+          statusPublicacao: decisao.status,
+          motivoPublicacao: decisao.motivo,
+          limiarUsado: decisao.limiarUsado,
+          severidadeCritica: decisao.severidadeCritica,
+          riscoAlto: decisao.riscoAlto || false,
+          iaFalhou: decisao.iaFalhou || false,
+
+          // SCORE E ANÁLISE
+          score: analise.score,
+          nivel: analise.nivel,
+          ancoras: analise.ancoras,
+          contextos: analise.contextos,
+          operacionalReal: analise.operacionalReal,
+          motivos: analise.motivos,
+          localidade: analise.localidade || null,
+          rodovia: analise.rodovia || null,
+          localizacao,
+
+          // COMPATIBILIDADE COM O SITE
+          lidaPor: [],
+          reacoes: { '👍': 0, '⚠️': 0, '🔥': 0 },
+          palavrasChaveEncontradas: palavrasEncontradas.length > 0 ? palavrasEncontradas : ['geral'],
+
+          // DATAS
+          dataPublicacao: dataPub,
+          dataColeta: new Date(),
+          dataExpiracao: calcularDataExpiracao(categoria, decisao.severidadeCritica)
+        };
+
+        await db.collection('noticias').add(noticia);
+        total++;
+        console.log('   ✅ SALVA');
+
+        const deveAlertar =
+          noticia.score >= SCORE_ALERTA ||
+          decisao.severidadeCritica === true ||
+          decisao.riscoAlto === true;
+
+        if (deveAlertar && decisao.status !== 'painel_interno') {
+          noticiasCriticas.push(noticia);
+        }
+      }
+    } catch (error) {
+      console.error(`❌ Erro em ${fonte.nome}:`, error.message);
+    }
+  }
+
+  console.log(`\n✅ Total salvo: ${total} notícia(s)`);
+  await enviarResumo(noticiasCriticas);
+}
+
+// ============================================================
+// EXECUÇÃO
+// ============================================================
+
+coletarNoticias()
+  .then(() => {
+    console.log('🏁 Coleta finalizada.');
+    process.exit(0);
+  })
+  .catch(err => {
+    console.error('💥 Erro na coleta:', err);
+    process.exit(1);
+  });
+
+module.exports = {
+  coletarNoticias,
+  calcularRelevancia,
+  determinarCategoria,
+  decidirPublicacao,
+  normalizar,
+  ehPepsico,
+  validarHardRulesReaplicadas
+};
