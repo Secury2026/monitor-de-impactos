@@ -205,13 +205,14 @@ module.exports = [
     nota: 'PepsiCo explícita — hard rule aprova mesmo sem interdição'
   },
   {
-    id: 'trans_006',
+     id: 'trans_006',
     titulo: 'Caminhão da PepsiCo envolvido em colisão na Anhanguera',
     resumo: 'Veículo da frota PepsiCo colidiu com carro na rodovia.',
     fonte: 'G1 - São Paulo',
     categoria_esperada: 'transito',
     decisao_esperada: 'publicar',
-    nota: 'PepsiCo explícita via frota'
+    ia_simulada: { categoria: 'transito', impacto: 80 },
+    nota: 'PepsiCo explícita via frota — IA confirma transito, hard rule aprova'
   },
 
   // ============================================================
@@ -240,13 +241,14 @@ module.exports = [
     nota: 'Greve em curso + localidade'
   },
   {
-    id: 'greve_002',
+     id: 'greve_002',
     titulo: 'Trabalhadores de empresas de ônibus encerram greve no Rio de Janeiro',
     resumo: 'Motoristas aceitam acordo salarial e voltam ao trabalho.',
     fonte: 'Agência Brasil',
-    categoria_esperada: 'geral',
+    categoria_esperada: 'irrelevante',
     decisao_esperada: 'nao_publicar',
-    nota: 'Greve encerrada — não é greveEmCurso nem grevePrevista'
+    ia_simulada: { categoria: 'irrelevante', impacto: 0 },
+    nota: 'Greve encerrada — IA declara irrelevante'
   },
 
   // ============================================================
@@ -259,16 +261,18 @@ module.exports = [
     fonte: 'G1 - Rio de Janeiro',
     categoria_esperada: 'clima',
     decisao_esperada: 'painel_interno',
-    nota: 'Bloqueio ("estão sem luz") + score 42 → painel interno (não publica)'
+    ia_simulada: { categoria: 'clima', impacto: 40 },
+    nota: 'Bloqueio ("estão sem luz") + IA classifica clima 40 → painel interno'
   },
   {
-    id: 'painel_002',
+   id: 'painel_002',
     titulo: 'Mananciais da Grande SP têm maior entrada de água em dezembro em 27 anos',
     resumo: 'Sistemas de abastecimento registram boa recuperação.',
     fonte: 'G1 - São Paulo',
     categoria_esperada: 'abastecimento',
     decisao_esperada: 'painel_interno',
-    nota: 'Bloqueio + score 27 → painel interno'
+    ia_simulada: { categoria: 'abastecimento', impacto: 30 },
+    nota: 'Bloqueio + IA classifica abastecimento 30 → painel interno'
   },
 
   // ============================================================
@@ -284,12 +288,12 @@ module.exports = [
     nota: 'Bloqueio + score baixo (2) → descartada (não salva)'
   },
   {
-    id: 'bloq_low_002',
-    titulo: 'Acidente com lanchas deixa pelo menos dois mortos em Búzios (RJ)',
-    resumo: 'Colisão entre embarcações em área de passeio.',
-    fonte: 'Agência Brasil',
-    categoria_esperada: 'risco_abastecimento',
+    id: 'bloq_low_001',
+    titulo: 'Cidade de SP registra 37,4°C e bate recorde histórico de calor em dezembro',
+    resumo: 'Segundo o Inmet, foi o dezembro mais quente desde 1961.',
+    fonte: 'G1 - São Paulo',
+    categoria_esperada: 'geral',
     decisao_esperada: 'nao_publicar',
-    nota: 'Acidente de passeio + bloqueio → descartada'
+    nota: 'Keyword-only não detecta "calor" sem "onda de calor"/"calor extremo". Sem IA, cat=geral, dec=nao_publicar'
   }
 ];
