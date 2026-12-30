@@ -47,10 +47,12 @@ async function testarCaso(caso) {
     categoria = 'clima';
     scoreFinal = calcularScoreFonteOficial(textoCompleto);
     analise.operacionalReal = true;
-  } else if (analise.bloqueadoPorPalavraChave) {
-    // Hard stop — não chama IA, usa score atual
-    categoria = determinarCategoria(analise, textoCompleto);
+   } else if (analise.bloqueadoPorPalavraChave) {
+    // Hard stop — bloqueado por keyword. Categoria final forçada 'geral'.
+    // (determinarCategoria pode retornar categoria espúria quando bloqueado)
+    categoria = 'geral';
     scoreFinal = analise.score;
+  }
   } else if (caso.ia_simulada) {
     // Simula resposta da IA + valida com hard rules
     const categoriaIA = caso.ia_simulada.categoria;
