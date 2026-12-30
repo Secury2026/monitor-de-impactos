@@ -1,15 +1,17 @@
 // ============================================================
-// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.3
+// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.4
 // ============================================================
-// Mudanças em relação à v4.2:
-//   - A2: quarentena com reprocessamento
-//         Notícias com iaFalhou=true são reprocessadas em runs futuros
-//         (antes ficavam órfãs por causa da dedup por link)
-//   - Nova função reprocessarQuarentena() chamada no início do run
-//   - Backoff exponencial: 30min, 2h, 6h, 12h, 24h
-//   - Limite de 5 tentativas; depois marca quarentenaEsgotada=true
-//   - Cap de 5 itens reprocessados por run (economiza cota Groq)
-//   - Dedup distingue "Duplicada" de "Em quarentena"
+// Mudanças em relação à v4.3:
+//   - A3: bloqueios contextuais
+//         Termos como 'protesto', 'manifestantes', 'manifestação'
+//         não são mais bloqueio absoluto.
+//         Só bloqueiam se NÃO houver contexto operacional liberador
+//         (rodovia, BR-, caminhoneiros, greve, piquete, rodoviários,
+//         transportadoras, bloqueio de rodovia...)
+//   - Nova lista PALAVRAS_BLOQUEIO_CONTEXTUAL
+//   - Removido /^Boletim\b/ do pré-filtro (muito amplo — pode filtrar
+//     boletins operacionais). Mantido apenas \bBoletim de Impactos\b
+//     (padrão específico do CEMADEN antigo).
 // ============================================================
 
 const { initializeApp, getApps } = require('firebase-admin/app');
@@ -90,14 +92,14 @@ function ehPepsico(textoNormalizado) {
 // ============================================================
 // PRÉ-FILTRO — descarta antes de chamar IA (economiza RPD)
 // ============================================================
-
+// A3: removido /^Boletim\b/i (muito amplo). Mantido só o padrão
+// específico do CEMADEN antigo.
 const PREFILTRO_DESCARTAR_REGEX = [
   /^Previsão do tempo hoje para /i,
   /^Previsao do tempo hoje para /i,
   /^VÍDEOS?:/i,
   /^Vídeo:/i,
   /^Vídeos:/i,
-  /^Boletim\b/i,
   /\bBoletim de Impactos\b/i,
   /^Risco de Seca na Agricultura Familiar/i,
   /^Monitoramento de Secas/i,
@@ -123,9 +125,11 @@ const EMAIL_REMETENTE = 'Monitor PepsiCo <onboarding@resend.dev>';
 const EMAIL_DESTINATARIOS = ['rapzxyok2019@gmail.com'];
 
 // ============================================================
-// PALAVRAS DE BLOQUEIO
+// PALAVRAS DE BLOQUEIO — ABSOLUTO
 // ============================================================
-
+// Bloqueio sempre. Não há contexto que libere.
+// A3: removidos os 8 termos de protesto/manifestação (foram para
+// PALAVRAS_BLOQUEIO_CONTEXTUAL — só bloqueiam sem contexto liberador).
 const PALAVRAS_BLOQUEIO = [
   'eleição', 'eleicoes', 'eleições', 'votação', 'votacao', 'partido político', 'partido politico',
   'deputado', 'senador', 'vereador', 'ministro', 'governador',
@@ -137,10 +141,6 @@ const PALAVRAS_BLOQUEIO = [
   'safra', 'soja', 'milho', 'trigo', 'café', 'cafe', 'plantio', 'colheita', 'agronegócio',
   'vacina', 'hospital', 'câncer', 'cancer', 'pandemia', 'covid',
   'viralizou', 'viraliza', 'internautas', 'curiosidade',
-
-  // Protestos civis (não são greves de caminhoneiros)
-  'protesto', 'protestam', 'manifestantes', 'manifestação', 'manifestacao',
-  'moradores bloqueiam', 'ato público', 'ato publico',
 
   // Eventos que JÁ ACABARAM / via liberada
   'via foi liberada', 'pista foi liberada', 'trânsito liberado', 'transito liberado',
@@ -187,6 +187,95 @@ const PALAVRAS_BLOQUEIO = [
 
   // Consumo já ocorrido (se já estão sem, não ajuda prever)
   'já estão sem água', 'estão sem luz', 'há dias sem água', 'há dias sem luz'
+];
+
+// ============================================================
+// PALAVRAS DE BLOQUEIO — CONTEXTUAL (A3)
+// ============================================================
+// Só bloqueia se NÃO houver contexto operacional liberador.
+// Ex: "protesto de caminhoneiros na BR-101" → liberado, IA decide.
+//     "protesto contra prefeito" → bloqueado.
+const PALAVRAS_BLOQUEIO_CONTEXTUAL = [
+  {
+    termo: 'protesto',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-', 'pe-', 'ce-', 'go-', 'ms-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao', 'piquete',
+      'rodoviários', 'rodoviarios',
+      'transportadoras', 'transportadora',
+      'bloqueio de rodovia', 'bloqueio de pista', 'bloqueio de avenida',
+      'interdição de rodovia', 'interdição de pista'
+    ]
+  },
+  {
+    termo: 'protestam',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-', 'pe-', 'ce-', 'go-', 'ms-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao', 'piquete',
+      'rodoviários', 'rodoviarios',
+      'transportadoras', 'transportadora'
+    ]
+  },
+  {
+    termo: 'manifestantes',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-', 'pe-', 'ce-', 'go-', 'ms-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao', 'piquete',
+      'rodoviários', 'rodoviarios',
+      'transportadoras', 'transportadora',
+      'bloqueio de rodovia', 'bloqueio de pista',
+      'interdição de rodovia'
+    ]
+  },
+  {
+    termo: 'manifestação',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-', 'pe-', 'ce-', 'go-', 'ms-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao', 'piquete',
+      'rodoviários', 'rodoviarios',
+      'transportadoras', 'transportadora'
+    ]
+  },
+  {
+    termo: 'manifestacao',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-', 'pe-', 'ce-', 'go-', 'ms-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao', 'piquete',
+      'rodoviários', 'rodoviarios',
+      'transportadoras', 'transportadora'
+    ]
+  },
+  {
+    termo: 'moradores bloqueiam',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao'
+    ]
+  },
+  {
+    termo: 'ato público',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao',
+      'rodoviários', 'rodoviarios'
+    ]
+  },
+  {
+    termo: 'ato publico',
+    liberaSe: [
+      'rodovia', 'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-',
+      'caminhoneiros', 'caminhoneiro',
+      'greve', 'paralisação', 'paralisacao',
+      'rodoviários', 'rodoviarios'
+    ]
+  }
 ];
 
 // ============================================================
@@ -563,7 +652,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
   let bloqueadoPorPalavraChave = false;
 
   // ==========================================================
-  // 1. BLOQUEIO
+  // 1. BLOQUEIO ABSOLUTO
   // ==========================================================
   for (const bloqueio of PALAVRAS_BLOQUEIO) {
     if (texto.includes(normalizar(bloqueio))) {
@@ -571,6 +660,28 @@ function calcularRelevancia(titulo, resumo, fonte) {
       bloqueadoPorPalavraChave = true;
       motivos.push(`bloqueio: ${bloqueio}`);
       break;
+    }
+  }
+
+  // ==========================================================
+  // 1b. BLOQUEIO CONTEXTUAL (A3)
+  // ==========================================================
+  // Só bloqueia se NÃO houver contexto operacional liberador.
+  // Se liberar (ex: "protesto de caminhoneiros na BR-101"),
+  // deixa a IA decidir.
+  if (!bloqueadoPorPalavraChave) {
+    for (const item of PALAVRAS_BLOQUEIO_CONTEXTUAL) {
+      if (texto.includes(normalizar(item.termo))) {
+        const temLiberacao = item.liberaSe.some(c => texto.includes(normalizar(c)));
+        if (!temLiberacao) {
+          score -= 60;
+          bloqueadoPorPalavraChave = true;
+          motivos.push(`bloqueio contextual: ${item.termo}`);
+          break;
+        } else {
+          motivos.push(`contextual liberado: ${item.termo}`);
+        }
+      }
     }
   }
 
@@ -1370,7 +1481,7 @@ async function geocodificar(cidade) {
   try {
     const response = await axios.get('https://nominatim.openstreetmap.org/search', {
       params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
-      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.3' },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.4' },
       timeout: 10000
     });
     if (response.data && response.data.length > 0) {
@@ -1601,7 +1712,6 @@ Se não conseguir, retorne: {"erro": "motivo"}`
 // ============================================================
 // Notícias que caíram em quarentena (iaFalhou=true) no passado são
 // reprocessadas aqui. Backoff exponencial. Sem envio de email.
-// Retorna array de notícias recuperadas (para entrar em noticiasCriticas).
 async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
   console.log('\n🔄 Verificando quarentena (notícias com iaFalhou=true)...');
 
@@ -1714,7 +1824,6 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
 
           console.log(`      ✅ Recuperada: cat=${categoria} score=${scoreFinal} status=${decisao.status}`);
 
-          // Constrói objeto para eventual envio de alerta
           if (decisao.status !== 'painel_interno' && decisao.status !== 'nao_publicar') {
             const noticiaRecuperada = {
               titulo,
@@ -1772,7 +1881,7 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
 
 async function coletarNoticias() {
 
-  console.log('📡 Iniciando Monitor de Impactos v4.3...');
+  console.log('📡 Iniciando Monitor de Impactos v4.4...');
 
   if (getApps().length === 0) initializeApp();
   const db = getFirestore();
