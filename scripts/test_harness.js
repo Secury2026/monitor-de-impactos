@@ -4,6 +4,7 @@
 // v2 mudanças:
 //   - Aplica deveDescartarAntesDeIA (prefilter) antes de tudo
 //   - Aplica validarHardRulesReaplicadas também no caminho não-IA
+//   - Bloqueado por keyword → categoria final 'geral'
 //   - Imprime analise.motivos nos casos que falham (diagnóstico)
 
 const {
@@ -47,12 +48,10 @@ async function testarCaso(caso) {
     categoria = 'clima';
     scoreFinal = calcularScoreFonteOficial(textoCompleto);
     analise.operacionalReal = true;
-   } else if (analise.bloqueadoPorPalavraChave) {
+  } else if (analise.bloqueadoPorPalavraChave) {
     // Hard stop — bloqueado por keyword. Categoria final forçada 'geral'.
-    // (determinarCategoria pode retornar categoria espúria quando bloqueado)
     categoria = 'geral';
     scoreFinal = analise.score;
-  }
   } else if (caso.ia_simulada) {
     // Simula resposta da IA + valida com hard rules
     const categoriaIA = caso.ia_simulada.categoria;
