@@ -277,8 +277,7 @@ module.exports = [
   // ============================================================
   // Bloqueio + score baixo → nao_publicar (não salva)
   // ============================================================
-  {
-     {
+  {    
     id: 'bloq_low_001',
     titulo: 'Cidade de SP registra 37,4°C e bate recorde histórico de calor em dezembro',
     resumo: 'Segundo o Inmet, foi o dezembro mais quente desde 1961.',
