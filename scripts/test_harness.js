@@ -1,0 +1,145 @@
+// ============================================================
+// TEST HARNESS — Wave 0
+// ============================================================
+// Roda o dataset contra o pipeline de classificação (sem Firestore, sem Groq).
+// Detecta regressões antes de qualquer mudança entrar em produção.
+//
+// Uso:
+//   cd scripts
+//   node test_harness.js
+
+const {
+  calcularRelevancia,
+  determinarCategoria,
+  decidirPublicacao,
+  normalizar,
+  validarHardRulesReaplicadas,
+  calcularScoreFonteOficial
+} = require('./coletar.js');
+
+const FONTES_OFICIAIS_LOCAL = ['inmet', 'cemaden', 'defesa civil', 'defesa_civil', 'crh'];
+const dataset = require('./test_dataset.js');
+
+async function testarCaso(caso) {
+  const analise = calcularRelevancia(caso.titulo, caso.resumo, caso.fonte);
+  const textoCompleto = normalizar(`${caso.titulo} ${caso.resumo}`);
+
+  const ehFonteOficial = FONTES_OFICIAIS_LOCAL.some(f =>
+    normalizar(caso.fonte).includes(normalizar(f))
+  );
+
+  let categoria, scoreFinal;
+
+  if (ehFonteOficial) {
+    // Bypass IA — determinístico (mesma lógica de coletar.js v4.7)
+    analise.bloqueadoPorPalavraChave = false;
+    categoria = 'clima';
+    scoreFinal = calcularScoreFonteOficial(textoCompleto);
+    analise.operacionalReal = true;
+  } else if (analise.bloqueadoPorPalavraChave) {
+    // Hard stop — não chama IA, usa score atual
+    categoria = determinarCategoria(analise, textoCompleto);
+    scoreFinal = analise.score;
+  } else if (caso.ia_simulada) {
+    // Simula resposta da IA
+    const categoriaIA = caso.ia_simulada.categoria;
+    const scoreIA = categoriaIA === 'irrelevante' ? 0 : caso.ia_simulada.impacto;
+
+    if (categoriaIA === 'irrelevante') {
+      categoria = 'irrelevante';
+      scoreFinal = 0;
+      analise.operacionalReal = false;
+    } else {
+      const hard = validarHardRulesReaplicadas(categoriaIA, textoCompleto, analise);
+      if (!hard.ok) {
+        categoria = 'geral';
+        scoreFinal = 0;
+        analise.operacionalReal = false;
+      } else {
+        categoria = categoriaIA;
+        scoreFinal = scoreIA;
+        if (scoreFinal >= 40) analise.operacionalReal = true;
+      }
+    }
+  } else {
+    // Sem IA — só keywords determinísticas
+    categoria = determinarCategoria(analise, textoCompleto);
+    scoreFinal = analise.score;
+  }
+
+  analise.score = scoreFinal;
+
+  let nivelFinal = 'DESCARTAR';
+  if (scoreFinal >= 85) nivelFinal = 'CRÍTICO';
+  else if (scoreFinal >= 70) nivelFinal = 'ALTO';
+  else if (scoreFinal >= 40) nivelFinal = 'MONITORAR';
+  analise.nivel = nivelFinal;
+
+  const decisao = decidirPublicacao(textoCompleto, analise, categoria, caso.fonte);
+
+  return {
+    decisao: decisao.status,
+    categoria,
+    scoreFinal,
+    bloqueado: analise.bloqueadoPorPalavraChave,
+    motivo: decisao.motivo
+  };
+}
+
+async function main() {
+  console.log('🧪 RODANDO HARNESS DE TESTES — Wave 0\n');
+
+  const resultados = { passou: 0, falhou: 0, skipped: 0 };
+  const falhas = [];
+
+  for (const caso of dataset) {
+    if (caso.skip) {
+      console.log(`⏭️  [SKIP] ${caso.id} — ${caso.nota || 'adiado para Wave 1'}`);
+      resultados.skipped++;
+      continue;
+    }
+
+    try {
+      const resultado = await testarCaso(caso);
+
+      const okCategoria = !caso.categoria_esperada ||
+        resultado.categoria === caso.categoria_esperada;
+      const okDecisao = !caso.decisao_esperada ||
+        resultado.decisao === caso.decisao_esperada;
+
+      if (okCategoria && okDecisao) {
+        console.log(`✅ [PASS] ${caso.id} — ${caso.titulo.slice(0, 55)}`);
+        resultados.passou++;
+      } else {
+        console.log(`❌ [FAIL] ${caso.id} — ${caso.titulo.slice(0, 55)}`);
+        console.log(`   esperado: cat="${caso.categoria_esperada}" dec="${caso.decisao_esperada}"`);
+        console.log(`   obtido:   cat="${resultado.categoria}" dec="${resultado.decisao}" (score ${resultado.scoreFinal})`);
+        console.log(`   motivo:   ${resultado.motivo}`);
+        resultados.falhou++;
+        falhas.push({ caso: caso.id, resultado });
+      }
+    } catch (err) {
+      console.log(`💥 [ERROR] ${caso.id} — ${err.message}`);
+      resultados.falhou++;
+    }
+  }
+
+  console.log(`\n📊 RESUMO:`);
+  console.log(`   ✅ Passou:   ${resultados.passou}`);
+  console.log(`   ❌ Falhou:   ${resultados.falhou}`);
+  console.log(`   ⏭️  Skipped:  ${resultados.skipped}`);
+  console.log(`   Total:      ${dataset.length}`);
+
+  if (resultados.falhou > 0) {
+    console.log(`\n⚠️  ${resultados.falhou} teste(s) falharam. Investigue antes de avançar.`);
+    process.exit(1);
+  } else {
+    console.log(`\n🎉 Todos os testes passaram!`);
+    process.exit(0);
+  }
+}
+
+main().catch(err => {
+  console.error('💥 Erro fatal:', err);
+  process.exit(1);
+});
