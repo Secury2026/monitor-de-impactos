@@ -1,22 +1,18 @@
 // ============================================================
-// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.6
+// MONITOR DE IMPACTOS - COLETOR OPERACIONAL v4.7
 // ============================================================
-// Mudanças em relação à v4.5:
-//   - A5: CEMADEN migrado para API JSON (wsAlertas2)
-//         Antigo RSS retornava boletins de 2021 (site congelado).
-//         Novo endpoint: https://painelalertas.cemaden.gov.br/wsAlertas2
-//         Filtra status=1 (ativos), ordena por severidade
-//   - A5: retry com backoff para INMET (e todas as fontes RSS)
-//         3 tentativas (5s, 15s, 30s)
-//   - A5: filtro de 48h condicional por fonte
-//         CEMADEN: não filtra (status=1 = ativo)
-//         INMET: extrai "Fim" do aviso; ignora só se expirado
-//         Outras: 48h padrão
-//   - A5: keywords CEMADEN no pipeline (risco hidrológico,
-//         movimento de massa, enxurrada)
-//   - A5: hard stop para bloqueio por palavra-chave
-//         (antes: -60 era só penalidade, score alto passava mesmo assim)
-//         Corrige o caso "Falha de luz fecha bares no Rio"
+// Mudanças em relação à v4.6:
+//   - Fix 1: Bypass IA para fontes oficiais (INMET, CEMADEN, Defesa Civil, CRH)
+//            Fontes governamentais vêm estruturadas — categoria forçada 'clima',
+//            score determinístico por severidade. Não chama Groq.
+//            Resolve: CEMADEN alerts rejeitados pela IA no v4.6.
+//   - Fix 2: Hard stop diferenciado por score
+//            bloqueado + score < 20 → nao_publicar (não salva)
+//            bloqueado + score >= 20 → painel_interno (salva, revisão humana)
+//            Resolve: 14 itens lixo salvos no v4.6.
+//   - Fix 3: parseURLComRetry via axios com User-Agent customizado
+//            rss-parser usava http nativo (UA padrão) — INMET bloqueava.
+//            axios + UA + Accept + responseEncoding utf8 resolve.
 // ============================================================
 
 const { initializeApp, getApps } = require('firebase-admin/app');
@@ -34,9 +30,6 @@ const SCORE_ALERTA = 70;
 const MAX_NOTICIAS_POR_FONTE = 3;
 const GROQ_BUDGET_DIARIO = 80;
 
-// ------------------------------------------------------------
-// LIMIARES POR CATEGORIA
-// ------------------------------------------------------------
 const LIMIARES_POR_CATEGORIA = {
   clima:          25,
   policial:       30,
@@ -53,7 +46,6 @@ const FONTES_OFICIAIS = ['inmet', 'cemaden', 'defesa civil', 'defesa_civil', 'cr
 const LIMIAR_FONTE_OFICIAL = 15;
 const LIMIAR_PAINEL_INTERNO = 20;
 
-// Localidades do RJ
 const LOCALIDADES_RJ = [
   'rio de janeiro', 'niterói', 'niteroi', 'duque de caxias',
   'nova iguaçu', 'nova iguacu', 'são gonçalo', 'sao goncalo',
@@ -70,7 +62,7 @@ const TERMOS_SEVERIDADE_CRITICA = [
 ];
 
 // ============================================================
-// PEPISCO — exceção explícita para acidentes/mortes
+// PEPISCO — exceção explícita
 // ============================================================
 
 const TERMOS_PEPSICO = [
@@ -96,7 +88,7 @@ function ehPepsico(textoNormalizado) {
 }
 
 // ============================================================
-// PRÉ-FILTRO — descarta antes de chamar IA
+// PRÉ-FILTRO
 // ============================================================
 
 const PREFILTRO_DESCARTAR_REGEX = [
@@ -316,7 +308,6 @@ const EVENTOS_OPERACIONAIS = {
       'defesa civil',
       'previsão do tempo', 'previsao do tempo',
       'previsão para hoje', 'previsao para hoje',
-      // A5 — CEMADEN
       'risco hidrológico', 'risco hidrologico',
       'movimento de massa',
       'enxurrada'
@@ -572,8 +563,6 @@ const FONTES = [
   { nome: 'CNN Brasil', url: 'https://www.cnnbrasil.com.br/feed/', categoria: 'geral' },
   { nome: 'Agência Brasil', url: 'https://agenciabrasil.ebc.com.br/rss/geral/feed.xml', categoria: 'geral' },
   { nome: 'INMET - Alertas', url: 'https://apiprevmet3.inmet.gov.br/avisos/rss', categoria: 'clima' },
-  // A5 — CEMADEN migrado para API JSON (wsAlertas2). O parser RSS padrão
-  // NÃO é usado para esta fonte — ver buscarAlertasCemadenComRetry().
   { nome: 'CEMADEN - Alertas', url: 'https://painelalertas.cemaden.gov.br/wsAlertas2', categoria: 'clima' },
   { nome: 'Portal do Trânsito', url: 'https://www.portaldotransito.com.br/feed/', categoria: 'transito' }
 ];
@@ -647,7 +636,6 @@ function calcularRelevancia(titulo, resumo, fonte) {
   const motivos = [];
   let bloqueadoPorPalavraChave = false;
 
-  // 1. BLOQUEIO ABSOLUTO
   for (const bloqueio of PALAVRAS_BLOQUEIO) {
     if (texto.includes(normalizar(bloqueio))) {
       score -= 60;
@@ -657,7 +645,6 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // 1b. BLOQUEIO CONTEXTUAL (A3)
   if (!bloqueadoPorPalavraChave) {
     for (const item of PALAVRAS_BLOQUEIO_CONTEXTUAL) {
       if (texto.includes(normalizar(item.termo))) {
@@ -674,7 +661,6 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // 2. ÂNCORAS
   const ancorasEncontradas = [];
   for (const [tema, config] of Object.entries(EVENTOS_OPERACIONAIS)) {
     const palavrasQueBateram = config.palavras.filter(p => texto.includes(normalizar(p)));
@@ -685,7 +671,6 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // 3. CONTEXTOS
   const contextos = {
     via: [
       'rodovia', 'avenida', 'rua', 'pista', 'estrada',
@@ -721,7 +706,6 @@ function calcularRelevancia(titulo, resumo, fonte) {
     }
   }
 
-  // 4. LOCALIDADE E RODOVIA
   const localidade = detectarLocalidade(titulo, resumo);
   if (localidade) {
     score += 15;
@@ -734,7 +718,6 @@ function calcularRelevancia(titulo, resumo, fonte) {
     motivos.push(`rodovia: ${rodovia}`);
   }
 
-  // 5. REGRA DE OPERACIONAL REAL
   const temAncora = ancorasEncontradas.length > 0;
   const temLocalidadeOuRodovia = !!localidade || !!rodovia;
   const temContextoReal =
@@ -758,21 +741,18 @@ function calcularRelevancia(titulo, resumo, fonte) {
     motivos.push('âncora sem contexto real');
   }
 
-  // 6. BAIXA UTILIDADE
   const baixaUtilidade = detectarBaixaUtilidade(texto);
   if (baixaUtilidade.length > 0) {
     score -= 5 * baixaUtilidade.length;
     motivos.push(`conteúdo secundário: ${baixaUtilidade.join(', ')}`);
   }
 
-  // 7. FONTE ESPECIALIZADA
   const fonteNormalizada = normalizar(fonte);
   if (fonteNormalizada.includes('seguranca') || fonteNormalizada.includes('policia')) {
     score += 10;
     motivos.push('fonte especializada');
   }
 
-  // 8. LIMITAR + NÍVEL
   score = Math.max(0, Math.min(100, score));
 
   let nivel = 'DESCARTAR';
@@ -795,7 +775,7 @@ function calcularRelevancia(titulo, resumo, fonte) {
 }
 
 // ============================================================
-// CATEGORIA — por PONTUAÇÃO COM CONTEXTO
+// CATEGORIA
 // ============================================================
 
 function determinarCategoria(analise, texto) {
@@ -812,7 +792,6 @@ function determinarCategoria(analise, texto) {
     risco_abastecimento: 0
   };
 
-  // 1. PESO POR ÂNCORA
   analise.ancoras.forEach(ancora => {
     const peso = EVENTOS_OPERACIONAIS[ancora] ? EVENTOS_OPERACIONAIS[ancora].peso : 0;
     if (ancora === 'clima')                    pontos.clima += peso;
@@ -824,7 +803,6 @@ function determinarCategoria(analise, texto) {
     if (ancora === 'risco_abastecimento')      pontos.abastecimento += peso;
   });
 
-  // BÔNUS CLIMA / ABASTECIMENTO
   if (['alagamento', 'alagamentos', 'enchente', 'inundacao', 'inundação',
        'chuva', 'temporal', 'tempestade', 'rio subiu', 'rio transbordou',
        'vazão', 'vazao', 'nível do rio', 'nivel do rio', 'cheia'].some(p => t2.includes(normalizar(p)))) {
@@ -837,7 +815,6 @@ function determinarCategoria(analise, texto) {
     pontos.abastecimento += 25;
   }
 
-  // 2. BÔNUS POR CONTEXTO
   const ctx = analise.contextos || [];
   if (ctx.includes('via')) {
     pontos.transito += 20;
@@ -853,9 +830,6 @@ function determinarCategoria(analise, texto) {
     for (const c in pontos) if (pontos[c] === maior) pontos[c] += 15;
   }
 
-  // 3. HARD RULES
-
-  // CLIMA
   const climaEmCurso = [
     'chuva forte', 'temporal', 'tempestade', 'vendaval',
     'alagamento em', 'alagou em', 'enchente em', 'inundacao em', 'inundação em',
@@ -865,7 +839,6 @@ function determinarCategoria(analise, texto) {
     'alerta de chuva', 'alerta de tempestade',
     'aviso de tempestade', 'aviso meteorológico', 'aviso meteorologico',
     'defesa civil alerta', 'defesa civil emite',
-    // A5 — CEMADEN
     'risco hidrológico', 'risco hidrologico',
     'movimento de massa'
   ].some(t => t2.includes(normalizar(t)));
@@ -885,7 +858,6 @@ function determinarCategoria(analise, texto) {
     pontos.clima = 0;
   }
 
-  // TRANSIÇÃO (2 camadas)
   const verboBloqueio = [
     'interdição', 'interdicao', 'interditado', 'interditada',
     'interditou', 'interdita',
@@ -933,7 +905,6 @@ function determinarCategoria(analise, texto) {
     pontos.transito = 0;
   }
 
-  // MORTE EM ACIDENTE
   const morteEmAcidente = [
     'morre em acidente', 'morreu em acidente',
     'morte em acidente', 'mortes em acidente',
@@ -951,7 +922,6 @@ function determinarCategoria(analise, texto) {
     pontos.transito = 0;
   }
 
-  // GREVE
   const greveEmCurso = [
     'greve em andamento', 'greve começou', 'greve comecou',
     'greve geral', 'greve de caminhoneiros', 'greve dos caminhoneiros',
@@ -982,7 +952,6 @@ function determinarCategoria(analise, texto) {
     pontos.greve = 0;
   }
 
-  // ABASTECIMENTO
   const abastecimentoEmCurso = [
     'falta de combustível', 'falta de combustivel',
     'falta de água', 'falta de agua',
@@ -1011,7 +980,6 @@ function determinarCategoria(analise, texto) {
     pontos.abastecimento = 0;
   }
 
-  // POLICIAL
   const policialReal = [
     'roubo de carga', 'carga roubada', 'furto de carga',
     'assalto a caminhão', 'assalto a caminhao',
@@ -1031,7 +999,6 @@ function determinarCategoria(analise, texto) {
     pontos.policial = 0;
   }
 
-  // INFRAESTRUTURA
   const infraReal = [
     'falta de energia', 'apagão', 'apagao',
     'queda de energia', 'interrupção de energia', 'interrupcao de energia',
@@ -1047,7 +1014,6 @@ function determinarCategoria(analise, texto) {
     pontos.infraestrutura = 0;
   }
 
-  // CLIMA SEM VIA VIRA PAINEL INTERNO
   const temViaReal = [
     'rodovia', 'avenida', 'rua', 'pista', 'estrada', 'via',
     'br-', 'sp-', 'mg-', 'pr-', 'rs-', 'sc-', 'ba-'
@@ -1064,7 +1030,6 @@ function determinarCategoria(analise, texto) {
   const temAlgumaCategoria = Object.values(pontos).some(p => p > 0);
   if (!temAlgumaCategoria) return 'geral';
 
-  // 4. ESCOLHE VENCEDOR
   let melhor = 'geral';
   let maior = 0;
   for (const cat in pontos) {
@@ -1088,7 +1053,7 @@ function determinarCategoria(analise, texto) {
 }
 
 // ============================================================
-// DETECTAR SEVERIDADE CRÍTICA
+// SEVERIDADE CRÍTICA
 // ============================================================
 
 function detectarSeveridadeCritica(texto, analise) {
@@ -1098,7 +1063,7 @@ function detectarSeveridadeCritica(texto, analise) {
 }
 
 // ============================================================
-// A1 — HARD RULES REAPLICADAS DEPOIS DA IA
+// A1 — HARD RULES REAPLICADAS
 // ============================================================
 
 function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
@@ -1109,7 +1074,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // CLIMA
   if (cat === 'clima') {
     const climaEmCurso = tem([
       'chuva forte', 'temporal', 'tempestade', 'vendaval',
@@ -1120,7 +1084,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
       'alerta de chuva', 'alerta de tempestade',
       'aviso de tempestade', 'aviso meteorológico', 'aviso meteorologico',
       'defesa civil alerta', 'defesa civil emite',
-      // A5 — CEMADEN
       'risco hidrológico', 'risco hidrologico',
       'movimento de massa'
     ]);
@@ -1154,7 +1117,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // TRANSIÇÃO
   if (cat === 'transito') {
     const verboBloqueio = tem([
       'interdição', 'interdicao', 'interditado', 'interditada',
@@ -1221,7 +1183,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // GREVE
   if (cat === 'greve') {
     const greveEmCurso = tem([
       'greve em andamento', 'greve começou', 'greve comecou',
@@ -1255,7 +1216,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // ABASTECIMENTO
   if (cat === 'abastecimento') {
     const abastecimentoEmCurso = tem([
       'falta de combustível', 'falta de combustivel',
@@ -1287,7 +1247,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // POLICIAL
   if (cat === 'policial') {
     const policialReal = tem([
       'roubo de carga', 'carga roubada', 'furto de carga',
@@ -1310,7 +1269,6 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
     return { ok: true, motivo: null };
   }
 
-  // INFRAESTRUTURA
   if (cat === 'infraestrutura') {
     const infraReal = tem([
       'falta de energia', 'apagão', 'apagao',
@@ -1333,14 +1291,52 @@ function validarHardRulesReaplicadas(categoriaIA, t2, analise) {
 }
 
 // ============================================================
+// FIX 1 (v4.7) — SCORE DETERMINÍSTICO PARA FONTE OFICIAL
+// ============================================================
+// Fontes oficiais (INMET, CEMADEN, Defesa Civil, CRH) vêm estruturadas.
+// Não precisa de IA — severidade é extraível do texto.
+// Retorna score 0-100 baseado em padrões conhecidos.
+function calcularScoreFonteOficial(textoNormalizado) {
+  // Default: fonte oficial reconhecida, sem padrão específico
+  let score = 65;
+
+  // INMET — Severidade Grau
+  if (textoNormalizado.includes('severidade grau: grande perigo')) return 90;
+  if (textoNormalizado.includes('severidade grau: perigo potencial')) return 70;
+  if (textoNormalizado.includes('severidade grau: perigo')) return 80;
+
+  // CEMADEN — Risco Hidrológico / Movimento de Massa
+  if (textoNormalizado.includes('risco hidrologico - muito alto')) return 90;
+  if (textoNormalizado.includes('risco hidrologico - severo')) return 90;
+  if (textoNormalizado.includes('risco hidrologico - alto')) return 85;
+  if (textoNormalizado.includes('risco hidrologico - moderado')) return 70;
+  if (textoNormalizado.includes('risco hidrologico - baixo')) return 50;
+  if (textoNormalizado.includes('movimento de massa - muito alto')) return 90;
+  if (textoNormalizado.includes('movimento de massa - alto')) return 85;
+  if (textoNormalizado.includes('movimento de massa - moderado')) return 70;
+  if (textoNormalizado.includes('movimento de massa - baixo')) return 50;
+
+  return score;
+}
+
+// ============================================================
 // DECIDIR PUBLICAÇÃO
 // ============================================================
 
 function decidirPublicacao(texto, analise, categoria, fonte) {
-  // A5 — hard stop: bloqueio por palavra-chave não publica
-  // Antes: o -60 era só penalidade, e score alto passava mesmo assim
-  // Caso real: "Falha de luz fecha bares no Rio" (score 42 passou)
+  // FIX 2 (v4.7) — hard stop diferenciado por score
+  // Bloqueado + score baixo → nao_publicar (não salva)
+  // Bloqueado + score alto → painel_interno (salva para revisão)
   if (analise.bloqueadoPorPalavraChave) {
+    if (analise.score < LIMIAR_PAINEL_INTERNO) {
+      return {
+        status: 'nao_publicar',
+        motivo: 'Bloqueada por palavra-chave — score baixo, descartada',
+        limiarUsado: LIMIAR_PAINEL_INTERNO,
+        severidadeCritica: false,
+        riscoAlto: false
+      };
+    }
     return {
       status: 'painel_interno',
       motivo: 'Bloqueada por palavra-chave — painel interno (não publica)',
@@ -1443,7 +1439,7 @@ async function geocodificar(cidade) {
   try {
     const response = await axios.get('https://nominatim.openstreetmap.org/search', {
       params: { q: `${cidade}, Brasil`, format: 'json', limit: 1 },
-      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.6' },
+      headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.7' },
       timeout: 10000
     });
     if (response.data && response.data.length > 0) {
@@ -1478,7 +1474,7 @@ function calcularDataExpiracao(categoria, severidadeCritica) {
 }
 
 // ============================================================
-// ENVIAR RESUMO POR E-MAIL
+// ENVIAR RESUMO
 // ============================================================
 
 async function enviarResumo(noticiasCriticas) {
@@ -1554,7 +1550,7 @@ async function enviarResumo(noticiasCriticas) {
 }
 
 // ============================================================
-// A8 — RESERVA TRANSACIONAL DE CHAMADA GROQ
+// A8 — RESERVA TRANSACIONAL GROQ
 // ============================================================
 
 async function reservarChamadaGroq(db, hoje, budget) {
@@ -1647,7 +1643,7 @@ async function resolverChamadaGroq(db, hoje, sucesso, headers, status) {
 }
 
 // ============================================================
-// ANÁLISE COM INTELIGÊNCIA ARTIFICIAL (GROQ) — v4.6
+// ANÁLISE IA (GROQ)
 // ============================================================
 
 async function analisarNoticiaComIA(titulo, resumo) {
@@ -1966,16 +1962,29 @@ async function reprocessarQuarentena(db, MAX_REPROCESSAMENTO = 5) {
 }
 
 // ============================================================
-// A5 — PARSE COM RETRY (para INMET e demais RSS)
+// FIX 3 (v4.7) — PARSE COM RETRY VIA AXIOS
 // ============================================================
-
+// Antes usava rss-parser.parseURL (http nativo, UA padrão) — INMET
+// bloqueava com ECONNRESET. Agora usa axios (UA custom + Accept +
+// responseEncoding utf8) + parseString.
 async function parseURLComRetry(parser, url, maxTentativas = 3) {
   const delays = [5000, 15000, 30000];
   let ultimoErro = null;
 
   for (let i = 0; i < maxTentativas; i++) {
     try {
-      return await parser.parseURL(url);
+      const response = await axios.get(url, {
+        timeout: 20000,
+        responseEncoding: 'utf8',
+        headers: {
+          'User-Agent': 'Monitor-Impactos-PepsiCo/4.7 (+https://github.com/secury2026/monitor-de-impactos)',
+          'Accept': 'application/rss+xml, application/xml, text/xml, application/json, */*'
+        }
+      });
+      const rawData = typeof response.data === 'string'
+        ? response.data
+        : response.data.toString();
+      return await parser.parseString(rawData);
     } catch (err) {
       ultimoErro = err;
       console.log(`   ⚠️ Tentativa ${i + 1}/${maxTentativas} falhou: ${err.message}`);
@@ -1991,11 +2000,9 @@ async function parseURLComRetry(parser, url, maxTentativas = 3) {
 }
 
 // ============================================================
-// A5 — CEMADEN: novo endpoint JSON (wsAlertas2)
+// CEMADEN — API JSON (wsAlertas2)
 // ============================================================
-// O site cemaden.gov.br/feed (RSS) retornava boletins de 2021.
-// Novo endpoint: painelalertas.cemaden.gov.br/wsAlertas2 (JSON).
-// Filtra status=1 (ativos), ordena por severidade.
+
 async function buscarAlertasCemadenComRetry(maxTentativas = 3) {
   const delays = [5000, 15000, 30000];
   let ultimoErro = null;
@@ -2004,7 +2011,7 @@ async function buscarAlertasCemadenComRetry(maxTentativas = 3) {
     try {
       const response = await axios.get('https://painelalertas.cemaden.gov.br/wsAlertas2', {
         timeout: 15000,
-        headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.6' }
+        headers: { 'User-Agent': 'Monitor-Impactos-PepsiCo/4.7' }
       });
 
       const alertas = response.data?.alertas || [];
@@ -2017,7 +2024,6 @@ async function buscarAlertasCemadenComRetry(maxTentativas = 3) {
         .sort((a, b) => {
           const sevDiff = (severityOrder[b.nivel?.toLowerCase()] || 0) - (severityOrder[a.nivel?.toLowerCase()] || 0);
           if (sevDiff !== 0) return sevDiff;
-          // Se mesma severidade, mais recente primeiro
           try {
             return new Date(b.datahoracriacao) - new Date(a.datahoracriacao);
           } catch (e) {
@@ -2055,7 +2061,7 @@ async function buscarAlertasCemadenComRetry(maxTentativas = 3) {
 
 async function coletarNoticias() {
 
-  console.log('📡 Iniciando Monitor de Impactos v4.6...');
+  console.log('📡 Iniciando Monitor de Impactos v4.7...');
 
   if (getApps().length === 0) initializeApp();
   const db = getFirestore();
@@ -2063,7 +2069,6 @@ async function coletarNoticias() {
 
   const hoje = new Date().toISOString().split('T')[0];
 
-  // Log do estado Groq
   try {
     const metricDoc = await db.collection('metrics').doc(hoje).get();
     if (metricDoc.exists) {
@@ -2084,7 +2089,6 @@ async function coletarNoticias() {
   let total = 0;
   const noticiasCriticas = [];
 
-  // A2 — reprocessar quarentena ANTES da coleta
   const recuperadas = await reprocessarQuarentena(db);
 
   for (const r of recuperadas) {
@@ -2103,6 +2107,7 @@ async function coletarNoticias() {
 
       const ehCemaden = fonte.nome.includes('CEMADEN');
       const ehInmet = fonte.nome.includes('INMET');
+      const ehFonteOficial = FONTES_OFICIAIS.some(f => normalizar(fonte.nome).includes(normalizar(f)));
 
       let feed;
       if (ehCemaden) {
@@ -2120,13 +2125,10 @@ async function coletarNoticias() {
 
         const agora = new Date();
 
-        // ----------------------------------------------------------
-        // FILTRO DE DATA: regras específicas por tipo de fonte (A5)
-        // ----------------------------------------------------------
+        // Filtro de data condicional por fonte
         if (ehCemaden) {
-          // CEMADEN: alertas com status=1 já são ativos — não filtra por idade
+          // CEMADEN: status=1 = ativo, não filtra por idade
         } else if (ehInmet) {
-          // INMET: tenta extrair "Fim" do texto do aviso
           const fimMatch = resumo.match(/Fim[\s:]+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)/i);
           if (fimMatch) {
             const fimStr = fimMatch[1].replace(' ', 'T').replace(/\.\d+$/, '');
@@ -2145,7 +2147,6 @@ async function coletarNoticias() {
             }
           }
         } else {
-          // Outras fontes: 48h padrão
           const idadeHoras = (agora - dataPub) / (1000 * 60 * 60);
           if (idadeHoras > 48) {
             console.log(`📰 ${titulo.slice(0, 70)}`);
@@ -2154,7 +2155,6 @@ async function coletarNoticias() {
           }
         }
 
-        // PRÉ-FILTRO
         if (deveDescartarAntesDeIA(titulo)) {
           console.log(`📰 ${titulo.slice(0, 70)}`);
           console.log(`   ⏭️ Pré-filtro — não gasta IA`);
@@ -2170,7 +2170,22 @@ async function coletarNoticias() {
         let nivelFinal = analise.nivel;
         let iaFalhou = false;
 
-        if (!analise.bloqueadoPorPalavraChave) {
+        // ==========================================================
+        // FIX 1 (v4.7) — BYPASS IA PARA FONTE OFICIAL
+        // ==========================================================
+        // Fontes governamentais (INMET, CEMADEN, Defesa Civil, CRH)
+        // vêm com severidade estruturada. Não precisa de IA.
+        // Categoria forçada = clima; score determinístico.
+        if (ehFonteOficial) {
+          analise.bloqueadoPorPalavraChave = false;  // fonte oficial é confiável
+          categoria = 'clima';
+          const scoreOficial = calcularScoreFonteOficial(textoCompleto);
+          scoreFinal = scoreOficial;
+          analise.operacionalReal = true;
+          analise.motivos.push(`Fonte oficial ${fonte.nome} — bypass IA (score ${scoreOficial})`);
+          console.log(`   🏛️ Fonte oficial — bypass IA: cat=clima | score=${scoreOficial}`);
+        } else if (!analise.bloqueadoPorPalavraChave) {
+          // Fluxo normal de IA para fontes não-oficiais
           const reserva = await reservarChamadaGroq(db, hoje, GROQ_BUDGET_DIARIO);
 
           if (!reserva.reservado) {
