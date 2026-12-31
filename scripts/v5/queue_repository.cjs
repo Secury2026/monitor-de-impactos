@@ -50,7 +50,7 @@ function validateItem(queueType, item) {
   }
 }
 
-function assertLease(item, workerId, leaseToken) {
+function assertLease(item, workerId, leaseToken, currentTime = new Date()) {
   if (
     item.status !== QUEUE_STATUS.PROCESSING ||
     item.leaseOwner !== workerId ||
@@ -59,7 +59,7 @@ function assertLease(item, workerId, leaseToken) {
     throw new Error("Lease inválido ou processamento não pertence ao worker.");
   }
 
-  if (Date.parse(item.leaseExpiresAt) <= Date.now()) {
+if (Date.parse(item.leaseExpiresAt) <= currentTime.getTime()) {
     throw new Error("Lease expirado.");
   }
 }
@@ -282,7 +282,7 @@ function createQueueRepository(db, options = {}) {
       }
 
       const item = snapshot.data();
-      assertLease(item, workerId, leaseToken);
+     assertLease(item, workerId, leaseToken, nowProvider());
 
       const updated = {
         ...item,
@@ -331,7 +331,7 @@ function createQueueRepository(db, options = {}) {
       }
 
       const item = snapshot.data();
-      assertLease(item, workerId, leaseToken);
+      assertLease(item, workerId, leaseToken, nowProvider());
 
       const now = nowISO();
       const attempts = item.attempts || 0;
