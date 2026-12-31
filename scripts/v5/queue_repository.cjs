@@ -270,6 +270,110 @@ function createQueueRepository(db, options = {}) {
     });
   }
 
+  
+async function completeWithRaw(
+  queueType,
+  itemId,
+  workerId,
+  leaseToken
+) {
+  if (queueType !== "ingestion") {
+    throw new Error(
+      "completeWithRaw aceita somente ingestion."
+    );
+  }
+
+  const collectionName = getCollectionName(queueType);
+  const queueRef = db.collection(collectionName).doc(itemId);
+
+  return db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(queueRef);
+
+    if (!snapshot.exists) {
+      throw new Error("Item da fila não encontrado.");
+    }
+
+    const item = snapshot.data();
+
+    assertLease(
+      item,
+      workerId,
+      leaseToken,
+      nowProvider()
+    );
+
+    const validation = validateIngestionItem(item);
+
+    if (!validation.valid) {
+      throw new Error(
+        `Ingestão inválida: ${validation.errors.join(" | ")}`
+      );
+    }
+
+    const rawRef = db
+      .collection("raw_news")
+      .doc(item.newsId);
+
+    const rawSnapshot = await transaction.get(rawRef);
+
+    const rawDocument = {
+      newsId: item.newsId,
+      sourceId: item.sourceId,
+      sourceItemKey: item.sourceItemKey,
+      rawHash: item.rawHash,
+      raw: item.raw,
+      ingestionQueueId: item.queueId,
+      schemaVersion: item.schemaVersion,
+      ingestedAt: nowISO()
+    };
+
+    if (rawSnapshot.exists) {
+      const existing = rawSnapshot.data();
+
+      if (
+        existing.newsId !== item.newsId ||
+        existing.rawHash !== item.rawHash
+      ) {
+        throw new Error(
+          "Conflito: raw_news já possui uma versão diferente desta notícia."
+        );
+      }
+    } else {
+      transaction.create(rawRef, rawDocument);
+    }
+
+    const completedAt = nowISO();
+
+    const updated = {
+      ...item,
+      status: QUEUE_STATUS.COMPLETED,
+      completedAt,
+      updatedAt: completedAt,
+      leaseOwner: null,
+      leaseToken: null,
+      leaseExpiresAt: null
+    };
+
+    validateItem(queueType, updated);
+
+    transaction.update(queueRef, {
+      status: QUEUE_STATUS.COMPLETED,
+      completedAt,
+      updatedAt: completedAt,
+      leaseOwner: null,
+      leaseToken: null,
+      leaseExpiresAt: null
+    });
+
+    return {
+      status: QUEUE_STATUS.COMPLETED,
+      newsId: item.newsId,
+      rawCreated: !rawSnapshot.exists
+    };
+  });
+}
+
+
   async function complete(queueType, itemId, workerId, leaseToken) {
     const collectionName = getCollectionName(queueType);
     const ref = db.collection(collectionName).doc(itemId);
@@ -401,12 +505,13 @@ function createQueueRepository(db, options = {}) {
   }
 
   return Object.freeze({
-    enqueue,
-    claimNext,
-    complete,
-    fail,
-    recoverExpired
-  });
+  enqueue,
+  claimNext,
+  complete,
+  completeWithRaw,
+  fail,
+  recoverExpired
+});
 }
 
 module.exports = {
