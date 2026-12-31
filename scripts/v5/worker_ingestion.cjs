@@ -82,13 +82,16 @@ async function processIngestionBatch(options = {}) {
         );
       }
 
-      await repository.complete(
-        "ingestion",
-        item.id,
-        workerId,
-        item.leaseToken
-      );
+    const completion = await repository.completeWithRaw(
+  "ingestion",
+  item.id,
+  workerId,
+  item.leaseToken
+);
 
+console.log(
+  `📦 Notícia preservada em raw_news: ${completion.newsId}`
+);
       result.completed++;
 
       console.log(`✅ Ingestão validada: ${item.id}`);
