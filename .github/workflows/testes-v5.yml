@@ -27,8 +27,8 @@ jobs:
           node --check scripts/v5/test_queue_contract.cjs
           node --check scripts/v5/test_queue_repository.cjs
 
-      - name: Testar contratos
+      - name: Testar contratos W1-1A
         run: node scripts/v5/test_queue_contract.cjs
 
-      - name: Testar repositório
+      - name: Testar repositório W1-1B
         run: node scripts/v5/test_queue_repository.cjs
