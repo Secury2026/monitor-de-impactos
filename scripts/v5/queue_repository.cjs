@@ -1,29 +1,66 @@
 
 const { randomUUID } = require("node:crypto");
 
-const QUEUE_COLLECTIONS = Object.freeze({
-  ingestion: "ingestion_queue",
-  classification: "classification_queue",
-  deadLetter: "dead_letter_queue"
+const {
+  QUEUE_SCHEMA_VERSION,
+  QUEUE_STATUS,
+  QUEUE_COLLECTIONS,
+  validateIngestionItem,
+  validateClassificationItem,
+  validateDeadLetterItem
+} = require("./queue_contract.cjs");
+
+const COLLECTIONS = Object.freeze({
+  ingestion: QUEUE_COLLECTIONS.INGESTION,
+  classification: QUEUE_COLLECTIONS.CLASSIFICATION,
+  deadLetter: QUEUE_COLLECTIONS.DEAD_LETTER
 });
 
-function getQueueCollection(queueType) {
-  const collection = QUEUE_COLLECTIONS[queueType];
+function getCollectionName(queueType) {
+  const name = COLLECTIONS[queueType];
 
-  if (!collection) {
+  if (!name) {
     throw new Error(`Tipo de fila inválido: ${queueType}`);
   }
 
-  return collection;
+  return name;
+}
+
+function toISO(value) {
+  const date = value instanceof Date ? value : new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    throw new Error("Data inválida.");
+  }
+
+  return date.toISOString();
+}
+
+function validateItem(queueType, item) {
+  const validator = queueType === "ingestion"
+    ? validateIngestionItem
+    : validateClassificationItem;
+
+  const result = validator(item);
+
+  if (!result.valid) {
+    throw new Error(
+      `Item inválido: ${result.errors.join(" | ")}`
+    );
+  }
 }
 
 function assertLease(item, workerId, leaseToken) {
   if (
-    item.status !== "processing" ||
+    item.status !== QUEUE_STATUS.PROCESSING ||
     item.leaseOwner !== workerId ||
     item.leaseToken !== leaseToken
   ) {
     throw new Error("Lease inválido ou processamento não pertence ao worker.");
+  }
+
+  if (Date.parse(item.leaseExpiresAt) <= Date.now()) {
+    throw new Error("Lease expirado.");
   }
 }
 
@@ -33,15 +70,42 @@ function createQueueRepository(db, options = {}) {
   }
 
   const random = options.random || Math.random;
+  const nowProvider = options.now || (() => new Date());
+
+  function nowISO() {
+    return toISO(nowProvider());
+  }
 
   async function enqueue(queueType, item) {
-    const collectionName = getQueueCollection(queueType);
+    const collectionName = getCollectionName(queueType);
 
-    if (!item || typeof item !== "object") {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error("Item inválido.");
     }
 
+    const now = nowISO();
     const documentId = item.queueId || randomUUID();
+
+    const normalized = {
+      ...item,
+      schemaVersion: QUEUE_SCHEMA_VERSION,
+      queueId: documentId,
+      queueType,
+      status: QUEUE_STATUS.PENDING,
+      attempts: Number.isInteger(item.attempts) ? item.attempts : 0,
+      maxAttempts: Number.isInteger(item.maxAttempts)
+        ? item.maxAttempts
+        : 5,
+      availableAt: item.availableAt ? toISO(item.availableAt) : now,
+      createdAt: item.createdAt ? toISO(item.createdAt) : now,
+      updatedAt: now,
+      leaseOwner: null,
+      leaseToken: null,
+      leaseExpiresAt: null
+    };
+
+    validateItem(queueType, normalized);
+
     const ref = db.collection(collectionName).doc(documentId);
 
     await db.runTransaction(async transaction => {
@@ -51,23 +115,86 @@ function createQueueRepository(db, options = {}) {
         return;
       }
 
-      transaction.create(ref, {
-        ...item,
-        queueId: documentId,
-        queueType,
-        status: "pending",
-        attempts: 0,
-        createdAt: item.createdAt || new Date(),
-        availableAt: item.availableAt || new Date(),
-        updatedAt: new Date()
-      });
+      transaction.create(ref, normalized);
     });
 
     return documentId;
   }
 
+  async function recoverExpired(queueType) {
+    const collectionName = getCollectionName(queueType);
+    const now = nowISO();
+    const collection = db.collection(collectionName);
+
+    return db.runTransaction(async transaction => {
+      const snapshot = await transaction.get(
+        collection.where("status", "==", QUEUE_STATUS.PROCESSING)
+      );
+
+      const expired = snapshot.docs
+        .filter(document => {
+          const item = document.data();
+
+          return (
+            item.leaseExpiresAt &&
+            Date.parse(item.leaseExpiresAt) <= Date.parse(now)
+          );
+        })
+        .sort((a, b) =>
+          Date.parse(a.data().leaseExpiresAt) -
+          Date.parse(b.data().leaseExpiresAt)
+        );
+
+      if (expired.length === 0) {
+        return false;
+      }
+
+      const document = expired[0];
+      const item = document.data();
+
+      if (item.attempts >= item.maxAttempts) {
+        const deadLetter = {
+          originalCollection: collectionName,
+          originalId: document.id,
+          originalItem: item,
+          reason: "lease_expired_max_attempts",
+          failedAt: now
+        };
+
+        const validation = validateDeadLetterItem(deadLetter);
+
+        if (!validation.valid) {
+          throw new Error(
+            `Dead letter inválida: ${validation.errors.join(" | ")}`
+          );
+        }
+
+        const deadLetterRef = db
+          .collection(COLLECTIONS.deadLetter)
+          .doc(randomUUID());
+
+        transaction.create(deadLetterRef, deadLetter);
+        transaction.delete(document.ref);
+
+        return true;
+      }
+
+      transaction.update(document.ref, {
+        status: QUEUE_STATUS.PENDING,
+        availableAt: now,
+        updatedAt: now,
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        lastError: "lease_expired"
+      });
+
+      return true;
+    });
+  }
+
   async function claimNext(queueType, workerId, leaseMs = 120000) {
-    const collectionName = getQueueCollection(queueType);
+    const collectionName = getCollectionName(queueType);
 
     if (!workerId || typeof workerId !== "string") {
       throw new Error("workerId obrigatório.");
@@ -77,51 +204,74 @@ function createQueueRepository(db, options = {}) {
       throw new Error("leaseMs precisa ser um inteiro de pelo menos 1000.");
     }
 
-    const now = new Date();
+    // Recupera no máximo um lease expirado por chamada.
+    await recoverExpired(queueType);
+
+    const now = nowISO();
     const leaseToken = randomUUID();
-    const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+    const leaseExpiresAt = toISO(
+      new Date(Date.parse(now) + leaseMs)
+    );
 
     const collection = db.collection(collectionName);
 
     return db.runTransaction(async transaction => {
-      const query = collection
-        .where("status", "==", "pending")
-        .where("availableAt", "<=", now)
-        .orderBy("availableAt", "asc")
-        .limit(1);
+      const snapshot = await transaction.get(
+        collection.where("status", "==", QUEUE_STATUS.PENDING)
+      );
 
-      const snapshot = await transaction.get(query);
+      const available = snapshot.docs
+        .filter(document => {
+          const item = document.data();
 
-      if (snapshot.empty) {
+          return (
+            item.availableAt &&
+            Date.parse(item.availableAt) <= Date.parse(now)
+          );
+        })
+        .sort((a, b) =>
+          Date.parse(a.data().availableAt) -
+          Date.parse(b.data().availableAt)
+        );
+
+      if (available.length === 0) {
         return null;
       }
 
-      const document = snapshot.docs[0];
+      const document = available[0];
       const item = document.data();
+      const attempts = (item.attempts || 0) + 1;
 
-      transaction.update(document.ref, {
-        status: "processing",
+      const updated = {
+        ...item,
+        status: QUEUE_STATUS.PROCESSING,
         leaseOwner: workerId,
         leaseToken,
         leaseExpiresAt,
-        attempts: (item.attempts || 0) + 1,
+        attempts,
+        updatedAt: now
+      };
+
+      validateItem(queueType, updated);
+
+      transaction.update(document.ref, {
+        status: QUEUE_STATUS.PROCESSING,
+        leaseOwner: workerId,
+        leaseToken,
+        leaseExpiresAt,
+        attempts,
         updatedAt: now
       });
 
       return {
         id: document.id,
-        ...item,
-        status: "processing",
-        leaseOwner: workerId,
-        leaseToken,
-        leaseExpiresAt,
-        attempts: (item.attempts || 0) + 1
+        ...updated
       };
     });
   }
 
   async function complete(queueType, itemId, workerId, leaseToken) {
-    const collectionName = getQueueCollection(queueType);
+    const collectionName = getCollectionName(queueType);
     const ref = db.collection(collectionName).doc(itemId);
 
     return db.runTransaction(async transaction => {
@@ -134,10 +284,22 @@ function createQueueRepository(db, options = {}) {
       const item = snapshot.data();
       assertLease(item, workerId, leaseToken);
 
+      const updated = {
+        ...item,
+        status: QUEUE_STATUS.COMPLETED,
+        completedAt: nowISO(),
+        updatedAt: nowISO(),
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null
+      };
+
+      validateItem(queueType, updated);
+
       transaction.update(ref, {
-        status: "completed",
-        completedAt: new Date(),
-        updatedAt: new Date(),
+        status: QUEUE_STATUS.COMPLETED,
+        completedAt: updated.completedAt,
+        updatedAt: updated.updatedAt,
         leaseOwner: null,
         leaseToken: null,
         leaseExpiresAt: null
@@ -153,13 +315,13 @@ function createQueueRepository(db, options = {}) {
     workerId,
     leaseToken,
     reason,
-    options = {}
+    config = {}
   ) {
-    const collectionName = getQueueCollection(queueType);
+    const collectionName = getCollectionName(queueType);
     const ref = db.collection(collectionName).doc(itemId);
 
-    const baseDelayMs = options.baseDelayMs || 30000;
-    const maxDelayMs = options.maxDelayMs || 3600000;
+    const baseDelayMs = config.baseDelayMs || 30000;
+    const maxDelayMs = config.maxDelayMs || 3600000;
 
     return db.runTransaction(async transaction => {
       const snapshot = await transaction.get(ref);
@@ -171,27 +333,36 @@ function createQueueRepository(db, options = {}) {
       const item = snapshot.data();
       assertLease(item, workerId, leaseToken);
 
+      const now = nowISO();
       const attempts = item.attempts || 0;
       const maxAttempts = item.maxAttempts || 5;
-      const now = new Date();
 
       if (attempts >= maxAttempts) {
-        const deadLetterRef = db
-          .collection(QUEUE_COLLECTIONS.deadLetter)
-          .doc(randomUUID());
-
-        transaction.create(deadLetterRef, {
+        const deadLetter = {
           originalCollection: collectionName,
           originalId: itemId,
           originalItem: item,
           reason: reason || "max_attempts_exceeded",
           failedAt: now
-        });
+        };
 
+        const validation = validateDeadLetterItem(deadLetter);
+
+        if (!validation.valid) {
+          throw new Error(
+            `Dead letter inválida: ${validation.errors.join(" | ")}`
+          );
+        }
+
+        const deadLetterRef = db
+          .collection(COLLECTIONS.deadLetter)
+          .doc(randomUUID());
+
+        transaction.create(deadLetterRef, deadLetter);
         transaction.delete(ref);
 
         return {
-          status: "dead_letter",
+          status: QUEUE_STATUS.DEAD_LETTER,
           attempts
         };
       }
@@ -207,10 +378,12 @@ function createQueueRepository(db, options = {}) {
         maxDelayMs
       );
 
-      const availableAt = new Date(now.getTime() + delayMs);
+      const availableAt = toISO(
+        new Date(Date.parse(now) + delayMs)
+      );
 
       transaction.update(ref, {
-        status: "pending",
+        status: QUEUE_STATUS.PENDING,
         availableAt,
         updatedAt: now,
         lastError: reason || "unknown_error",
@@ -220,7 +393,7 @@ function createQueueRepository(db, options = {}) {
       });
 
       return {
-        status: "pending",
+        status: QUEUE_STATUS.PENDING,
         attempts,
         availableAt
       };
@@ -231,11 +404,11 @@ function createQueueRepository(db, options = {}) {
     enqueue,
     claimNext,
     complete,
-    fail
+    fail,
+    recoverExpired
   });
 }
 
 module.exports = {
-  QUEUE_COLLECTIONS,
   createQueueRepository
 };
