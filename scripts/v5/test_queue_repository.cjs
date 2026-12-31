@@ -1,5 +1,6 @@
 
 const assert = require("node:assert/strict");
+
 const {
   createQueueRepository
 } = require("./queue_repository.cjs");
@@ -79,56 +80,31 @@ class FakeCollection {
 }
 
 class FakeQuery {
-  constructor(collection, filters = [], ordering = null, max = Infinity) {
+  constructor(collection, filters = []) {
     this.collection = collection;
     this.filters = filters;
-    this.ordering = ordering;
-    this.max = max;
   }
 
   where(field, operator, value) {
     return new FakeQuery(
       this.collection,
-      [...this.filters, { field, operator, value }],
-      this.ordering,
-      this.max
-    );
-  }
-
-  orderBy(field, direction = "asc") {
-    return new FakeQuery(
-      this.collection,
-      this.filters,
-      { field, direction },
-      this.max
-    );
-  }
-
-  limit(value) {
-    return new FakeQuery(
-      this.collection,
-      this.filters,
-      this.ordering,
-      value
+      [...this.filters, { field, operator, value }]
     );
   }
 
   async getSnapshot() {
-    let results = [];
+    const results = [];
 
     for (const [path, data] of this.collection.db.data.entries()) {
-      if (!path.startsWith(`${this.collection.name}/`)) continue;
+      if (!path.startsWith(`${this.collection.name}/`)) {
+        continue;
+      }
 
       const matches = this.filters.every(filter => {
         const fieldValue = data[filter.field];
 
         if (filter.operator === "==") {
           return fieldValue === filter.value;
-        }
-
-        if (filter.operator === "<=") {
-          return fieldValue instanceof Date &&
-            fieldValue.getTime() <= filter.value.getTime();
         }
 
         return false;
@@ -143,21 +119,6 @@ class FakeQuery {
       }
     }
 
-    if (this.ordering) {
-      const field = this.ordering.field;
-
-      results.sort((a, b) => {
-        const difference =
-          a.data()[field].getTime() - b.data()[field].getTime();
-
-        return this.ordering.direction === "desc"
-          ? -difference
-          : difference;
-      });
-    }
-
-    results = results.slice(0, this.max);
-
     return {
       empty: results.length === 0,
       docs: results
@@ -165,38 +126,94 @@ class FakeQuery {
   }
 }
 
-function test(name, callback) {
-  return callback()
-    .then(() => console.log(`✅ ${name}`))
-    .catch(error => {
-      console.error(`❌ ${name}`);
-      throw error;
-    });
+function ingestionItem(extra = {}) {
+  return {
+    newsId: "news-001",
+    sourceId: "source-001",
+    sourceItemKey: "source-item-001",
+    rawHash: "hash-001",
+    raw: {
+      title: "Interdição de rodovia",
+      link: "https://example.com/noticia"
+    },
+    ...extra
+  };
+}
+
+function classificationItem(extra = {}) {
+  return {
+    eventId: "event-001",
+    newsIds: ["news-001", "news-002"],
+    ...extra
+  };
+}
+
+async function test(name, callback) {
+  await callback();
+  console.log(`✅ ${name}`);
 }
 
 async function run() {
+  let passed = 0;
+  let failed = 0;
+
+  async function check(name, callback) {
+    try {
+      await test(name, callback);
+      passed++;
+    } catch (error) {
+      failed++;
+      console.error(`❌ ${name}`);
+      console.error(error.message);
+    }
+  }
+
   console.log("\n=== TESTES DO REPOSITÓRIO DE FILAS ===\n");
 
-  await test("Cria item na fila de ingestão", async () => {
+  await check("Cria item de ingestão válido", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    const id = await repository.enqueue("ingestion", {
-      newsId: "news-001",
-      sourceId: "source-001"
-    });
-
-    assert.ok(id);
-    assert.equal(
-      db.data.get(`ingestion_queue/${id}`).status,
-      "pending"
+    const id = await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "ing-001" })
     );
-    assert.ok(
-      db.data.get(`ingestion_queue/${id}`).availableAt instanceof Date
+
+    const stored = db.data.get(`ingestion_queue/${id}`);
+
+    assert.equal(stored.status, "pending");
+    assert.equal(stored.schemaVersion, 1);
+    assert.ok(typeof stored.availableAt === "string");
+    assert.ok(!Number.isNaN(Date.parse(stored.availableAt)));
+  });
+
+  await check("Cria item de classificação válido", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
+
+    const id = await repository.enqueue(
+      "classification",
+      classificationItem({ queueId: "class-001" })
+    );
+
+    const stored = db.data.get(`classification_queue/${id}`);
+
+    assert.equal(stored.queueType, "classification");
+    assert.equal(stored.eventId, "event-001");
+  });
+
+  await check("Rejeita item de ingestão inválido", async () => {
+    const repository = createQueueRepository(new FakeFirestore());
+
+    await assert.rejects(
+      () => repository.enqueue("ingestion", {
+        newsId: "news-001"
+      }),
+      /Item inválido/
     );
   });
 
-  await test("Impede tipo de fila inválido", async () => {
+  await check("Rejeita tipo de fila inválido", async () => {
     const repository = createQueueRepository(new FakeFirestore());
 
     await assert.rejects(
@@ -205,14 +222,11 @@ async function run() {
     );
   });
 
-  await test("Não duplica item com o mesmo queueId", async () => {
+  await check("Não duplica item com mesmo queueId", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    const item = {
-      queueId: "item-unico",
-      newsId: "news-001"
-    };
+    const item = ingestionItem({ queueId: "unique-001" });
 
     const first = await repository.enqueue("ingestion", item);
     const second = await repository.enqueue("ingestion", item);
@@ -221,13 +235,14 @@ async function run() {
     assert.equal(db.data.size, 1);
   });
 
-  await test("Worker consegue reivindicar item pendente", async () => {
+  await check("Worker reivindica item pendente", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    await repository.enqueue("ingestion", {
-      queueId: "claim-001"
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "claim-001" })
+    );
 
     const claimed = await repository.claimNext(
       "ingestion",
@@ -238,16 +253,18 @@ async function run() {
     assert.equal(claimed.status, "processing");
     assert.equal(claimed.leaseOwner, "worker-01");
     assert.ok(claimed.leaseToken);
+    assert.ok(claimed.leaseExpiresAt);
     assert.equal(claimed.attempts, 1);
   });
 
-  await test("Não reivindica novamente item em processamento", async () => {
+  await check("Não reivindica novamente item em processamento", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    await repository.enqueue("ingestion", {
-      queueId: "claim-002"
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "claim-002" })
+    );
 
     await repository.claimNext("ingestion", "worker-01");
 
@@ -259,13 +276,14 @@ async function run() {
     assert.equal(second, null);
   });
 
-  await test("Conclui item com lease válido", async () => {
+  await check("Conclui item com lease válido", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    await repository.enqueue("ingestion", {
-      queueId: "complete-001"
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "complete-001" })
+    );
 
     const claimed = await repository.claimNext(
       "ingestion",
@@ -280,19 +298,21 @@ async function run() {
     );
 
     assert.equal(result, true);
-    assert.equal(
-      db.data.get(`ingestion_queue/${claimed.id}`).status,
-      "completed"
-    );
+
+    const stored = db.data.get(`ingestion_queue/${claimed.id}`);
+
+    assert.equal(stored.status, "completed");
+    assert.ok(stored.completedAt);
   });
 
-  await test("Rejeita conclusão com lease inválido", async () => {
+  await check("Rejeita conclusão com worker incorreto", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    await repository.enqueue("ingestion", {
-      queueId: "lease-001"
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "lease-001" })
+    );
 
     const claimed = await repository.claimNext(
       "ingestion",
@@ -310,15 +330,16 @@ async function run() {
     );
   });
 
-  await test("Falha temporária devolve item para pendente", async () => {
+  await check("Falha temporária devolve item para pendente", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db, {
       random: () => 0.5
     });
 
-    await repository.enqueue("ingestion", {
-      queueId: "retry-001"
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "retry-001" })
+    );
 
     const claimed = await repository.claimNext(
       "ingestion",
@@ -340,17 +361,19 @@ async function run() {
     assert.equal(stored.status, "pending");
     assert.equal(stored.lastError, "erro_temporario");
     assert.equal(stored.leaseToken, null);
-    assert.ok(stored.availableAt instanceof Date);
   });
 
-  await test("Move item para dead letter após limite de tentativas", async () => {
+  await check("Move item para dead letter após limite", async () => {
     const db = new FakeFirestore();
     const repository = createQueueRepository(db);
 
-    await repository.enqueue("ingestion", {
-      queueId: "dead-001",
-      maxAttempts: 1
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({
+        queueId: "dead-001",
+        maxAttempts: 1
+      })
+    );
 
     const claimed = await repository.claimNext(
       "ingestion",
@@ -368,14 +391,166 @@ async function run() {
     assert.equal(result.status, "dead_letter");
     assert.equal(db.data.has(`ingestion_queue/${claimed.id}`), false);
 
-    const deadLetters = [
-      ...db.data.keys()
-    ].filter(key => key.startsWith("dead_letter_queue/"));
+    const deadLetters = [...db.data.keys()].filter(
+      key => key.startsWith("dead_letter_queue/")
+    );
 
     assert.equal(deadLetters.length, 1);
   });
 
-  await test("Rejeita lease menor que o mínimo permitido", async () => {
+  await check("Recupera lease expirado", async () => {
+    const db = new FakeFirestore();
+
+    let clock = new Date("2026-12-30T20:00:00.000Z");
+
+    const repository = createQueueRepository(db, {
+      now: () => clock
+    });
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "expired-001" })
+    );
+
+    const first = await repository.claimNext(
+      "ingestion",
+      "worker-01",
+      1000
+    );
+
+    clock = new Date("2026-12-30T20:00:02.000Z");
+
+    const recovered = await repository.recoverExpired("ingestion");
+
+    assert.equal(recovered, true);
+
+    const stored = db.data.get(`ingestion_queue/${first.id}`);
+
+    assert.equal(stored.status, "pending");
+    assert.equal(stored.leaseToken, null);
+    assert.equal(stored.lastError, "lease_expired");
+  });
+
+  await check("Outro worker consegue assumir lease recuperado", async () => {
+    const db = new FakeFirestore();
+
+    let clock = new Date("2026-12-30T20:00:00.000Z");
+
+    const repository = createQueueRepository(db, {
+      now: () => clock
+    });
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "reclaim-001" })
+    );
+
+    const first = await repository.claimNext(
+      "ingestion",
+      "worker-01",
+      1000
+    );
+
+    clock = new Date("2026-12-30T20:00:02.000Z");
+
+    const second = await repository.claimNext(
+      "ingestion",
+      "worker-02",
+      1000
+    );
+
+    assert.ok(second);
+    assert.equal(second.leaseOwner, "worker-02");
+    assert.notEqual(second.leaseToken, first.leaseToken);
+    assert.equal(second.attempts, 2);
+  });
+
+  await check("Worker antigo não conclui lease recuperado", async () => {
+    const db = new FakeFirestore();
+
+    let clock = new Date("2026-12-30T20:00:00.000Z");
+
+    const repository = createQueueRepository(db, {
+      now: () => clock
+    });
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "stale-001" })
+    );
+
+    const first = await repository.claimNext(
+      "ingestion",
+      "worker-01",
+      1000
+    );
+
+    clock = new Date("2026-12-30T20:00:02.000Z");
+
+    const second = await repository.claimNext(
+      "ingestion",
+      "worker-02",
+      1000
+    );
+
+    await assert.rejects(
+      () => repository.complete(
+        "ingestion",
+        first.id,
+        "worker-01",
+        first.leaseToken
+      ),
+      /Lease inválido/
+    );
+
+    assert.equal(second.leaseOwner, "worker-02");
+  });
+
+  await check("Lease expirado no limite vai para dead letter", async () => {
+    const db = new FakeFirestore();
+
+    let clock = new Date("2026-12-30T20:00:00.000Z");
+
+    const repository = createQueueRepository(db, {
+      now: () => clock
+    });
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({
+        queueId: "expired-dead-001",
+        maxAttempts: 1
+      })
+    );
+
+    const claimed = await repository.claimNext(
+      "ingestion",
+      "worker-01",
+      1000
+    );
+
+    clock = new Date("2026-12-30T20:00:02.000Z");
+
+    const recovered = await repository.recoverExpired("ingestion");
+
+    assert.equal(recovered, true);
+    assert.equal(
+      db.data.has(`ingestion_queue/${claimed.id}`),
+      false
+    );
+
+    const deadLetters = [...db.data.entries()].filter(
+      ([key]) => key.startsWith("dead_letter_queue/")
+    );
+
+    assert.equal(deadLetters.length, 1);
+    assert.equal(
+      deadLetters[0][1].reason,
+      "lease_expired_max_attempts"
+    );
+  });
+
+  await check("Rejeita lease menor que o mínimo", async () => {
     const repository = createQueueRepository(new FakeFirestore());
 
     await assert.rejects(
@@ -384,7 +559,15 @@ async function run() {
     );
   });
 
-  console.log("\n=== FIM DOS TESTES ===\n");
+  console.log("\n====================================");
+  console.log(`RESULTADO W1-1B: ${passed}/${passed + failed}`);
+  console.log(`Aprovados: ${passed}`);
+  console.log(`Falhas: ${failed}`);
+  console.log("====================================\n");
+
+  if (failed > 0) {
+    process.exitCode = 1;
+  }
 }
 
 run().catch(error => {
