@@ -20,6 +20,8 @@ const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const Parser = require('rss-parser');
 const axios = require('axios');
 const { Resend } = require('resend');
+const { createHash } = require('node:crypto');
+const { createQueueRepository } = require('./v5/queue_repository.cjs');
 
 // ============================================================
 // CONFIGURAÇÕES
@@ -2102,9 +2104,18 @@ async function coletarNoticias() {
 
   console.log('📡 Iniciando Monitor de Impactos v4.7...');
 
-  if (getApps().length === 0) initializeApp();
-  const db = getFirestore();
-  const parser = new Parser();
+if (getApps().length === 0) initializeApp();
+
+const db = getFirestore();
+const parser = new Parser();
+
+const queueRepository = createQueueRepository(db);
+
+function hashTexto(valor) {
+  return createHash('sha256')
+    .update(String(valor))
+    .digest('hex');
+}
 
   const hoje = new Date().toISOString().split('T')[0];
 
@@ -2193,6 +2204,65 @@ async function coletarNoticias() {
             continue;
           }
         }
+
+                // ==========================================================
+        // V5.0 — INGESTÃO BRUTA
+        // Registra a notícia antes da classificação da v4.7.
+        // A fila não publica nem altera a decisão do coletor antigo.
+        // ==========================================================
+
+        const sourceId = normalizar(fonte.nome)
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+
+        const sourceItemKey = link && link !== '#'
+          ? link.trim()
+          : `${titulo.trim()}|${dataPub.toISOString()}`;
+
+        const newsId = `news_${hashTexto(
+          `${sourceId}|${sourceItemKey}`
+        )}`;
+
+        const queueId = `ing_${hashTexto(
+          `${sourceId}|${sourceItemKey}`
+        )}`;
+
+        const rawHash = hashTexto(JSON.stringify({
+          title: titulo,
+          summary: resumo,
+          link,
+          publishedAt: dataPub.toISOString()
+        }));
+
+        try {
+          await queueRepository.enqueue('ingestion', {
+            queueId,
+            newsId,
+            sourceId,
+            sourceItemKey,
+            rawHash,
+
+            raw: {
+              title: titulo,
+              link,
+              summary: resumo,
+              publishedAt: dataPub.toISOString(),
+              sourceName: fonte.nome
+            },
+
+            maxAttempts: 5
+          });
+
+          console.log('   📥 V5: notícia registrada na ingestion_queue');
+        } catch (queueError) {
+          console.error(
+            `   ⚠️ V5: falha ao registrar na ingestion_queue: ${queueError.message}`
+          );
+        }
+
+        // ==========================================================
+        // V4.7 — PRÉ-FILTRO ORIGINAL
+        // ==========================================================
 
         if (deveDescartarAntesDeIA(titulo)) {
           console.log(`📰 ${titulo.slice(0, 70)}`);
