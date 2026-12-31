@@ -304,6 +304,125 @@ async function run() {
     assert.equal(stored.status, "completed");
     assert.ok(stored.completedAt);
   });
+  
+  await check("Conclui ingestão e grava notícia em raw_news", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "raw-001" })
+    );
+
+    const claimed = await repository.claimNext(
+      "ingestion",
+      "worker-01"
+    );
+
+    const result = await repository.completeWithRaw(
+      "ingestion",
+      claimed.id,
+      "worker-01",
+      claimed.leaseToken
+    );
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.newsId, "news-001");
+    assert.equal(result.rawCreated, true);
+
+    const queue = db.data.get(`ingestion_queue/${claimed.id}`);
+    const raw = db.data.get("raw_news/news-001");
+
+    assert.equal(queue.status, "completed");
+    assert.equal(raw.newsId, "news-001");
+    assert.equal(raw.rawHash, "hash-001");
+    assert.equal(raw.sourceId, "source-001");
+    assert.equal(raw.raw.title, "Interdição de rodovia");
+    assert.ok(raw.ingestedAt);
+  });
+
+  await check("Não duplica notícia existente com mesmo rawHash", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
+
+    db.data.set("raw_news/news-001", {
+      newsId: "news-001",
+      rawHash: "hash-001",
+      raw: {
+        title: "Notícia já existente"
+      }
+    });
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "raw-002" })
+    );
+
+    const claimed = await repository.claimNext(
+      "ingestion",
+      "worker-01"
+    );
+
+    const result = await repository.completeWithRaw(
+      "ingestion",
+      claimed.id,
+      "worker-01",
+      claimed.leaseToken
+    );
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.rawCreated, false);
+
+    const raw = db.data.get("raw_news/news-001");
+
+    assert.equal(raw.raw.title, "Notícia já existente");
+
+    const queue = db.data.get(`ingestion_queue/${claimed.id}`);
+
+    assert.equal(queue.status, "completed");
+  });
+
+  await check("Rejeita conflito de rawHash e mantém fila sem conclusão", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
+
+    db.data.set("raw_news/news-001", {
+      newsId: "news-001",
+      rawHash: "hash-diferente",
+      raw: {
+        title: "Outra versão da notícia"
+      }
+    });
+
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "raw-003" })
+    );
+
+    const claimed = await repository.claimNext(
+      "ingestion",
+      "worker-01"
+    );
+
+    await assert.rejects(
+      () => repository.completeWithRaw(
+        "ingestion",
+        claimed.id,
+        "worker-01",
+        claimed.leaseToken
+      ),
+      /Conflito: raw_news já possui uma versão diferente/
+    );
+
+    const queue = db.data.get(`ingestion_queue/${claimed.id}`);
+
+    assert.equal(queue.status, "processing");
+    assert.equal(queue.leaseOwner, "worker-01");
+
+    const raw = db.data.get("raw_news/news-001");
+
+    assert.equal(raw.rawHash, "hash-diferente");
+  });
 
   await check("Rejeita conclusão com worker incorreto", async () => {
     const db = new FakeFirestore();
