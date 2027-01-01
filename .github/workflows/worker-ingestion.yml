@@ -69,8 +69,8 @@ jobs:
             if (!credentials.project_id || !credentials.private_key) {
               throw new Error('Credenciais Firebase incompletas.');
             }
-           console.log('Credenciais Firebase válidas.');
-console.log('Projeto Firebase:', credentials.project_id);
+                     console.log('Credenciais Firebase válidas.');
+            console.log('Projeto Firebase:', credentials.project_id);
           "
 
       - name: Validar sintaxe do worker
