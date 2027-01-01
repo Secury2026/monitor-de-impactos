@@ -1,15 +1,14 @@
-
 "use strict";
 
 const assert = require("node:assert/strict");
 
 const {
-  NORMALIZATION_STATUS
+  NORMALIZER_SCHEMA_VERSION,
+  NORMALIZATION_STATUS,
+  validateRawNewsDocument,
+  validateNormalizedNewsDocument,
+  validateNormalizationResult
 } = require("./normalizer_contract.cjs");
-
-const {
-  normalizeRawNewsDocument
-} = require("./normalizer.cjs");
 
 let passed = 0;
 let failed = 0;
@@ -30,7 +29,6 @@ function createRawNews(overrides = {}) {
   return {
     newsId: "news_test_001",
     sourceId: "source_test",
-    sourceItemKey: "item_001",
     rawHash: "hash_test_001",
     raw: {
       title: "Acidente provoca interdição em rodovia",
@@ -39,255 +37,222 @@ function createRawNews(overrides = {}) {
       publishedAt: "2026-12-30T12:00:00.000Z",
       sourceName: "Fonte de teste"
     },
-    ingestionQueueId: "ing_test_001",
-    schemaVersion: 1,
-    ingestedAt: "2026-12-30T12:05:00.000Z",
     ...overrides
   };
 }
 
-const FIXED_DATE = "2027-01-01T12:00:00.000Z";
+function createNormalizedNews(overrides = {}) {
+  return {
+    newsId: "news_test_001",
+    sourceId: "source_test",
+    rawHash: "hash_test_001",
+    normalizerVersion: NORMALIZER_SCHEMA_VERSION,
+    normalizedAt: "2027-01-01T12:00:00.000Z",
+    normalized: {
+      title: "Acidente provoca interdição em rodovia",
+      summary: "Colisão causa bloqueio parcial da rodovia.",
+      locationText: null,
+      eventType: "acidente",
+      keywords: ["acidente", "interdição", "rodovia"]
+    },
+    ...overrides
+  };
+}
 
-test("Normaliza uma notícia válida", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
+test("Aceita documento raw_news válido", () => {
+  const result = validateRawNewsDocument(createRawNews());
 
-  assert.equal(result.status, NORMALIZATION_STATUS.NORMALIZED);
-  assert.equal(result.newsId, "news_test_001");
-  assert.equal(result.document.normalized.title,
-    "Acidente provoca interdição em rodovia");
-});
-
-test("Preserva newsId, sourceId e rawHash", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.newsId, "news_test_001");
-  assert.equal(result.document.sourceId, "source_test");
-  assert.equal(result.document.rawHash, "hash_test_001");
-});
-
-test("Registra a versão numérica do normalizador", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalizerVersion, 1);
-  assert.equal(typeof result.document.normalizerVersion, "number");
-});
-
-test("Usa a data informada nas opções", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalizedAt, FIXED_DATE);
+  assert.equal(result.valid, true);
 });
 
 test("Rejeita documento raw_news nulo", () => {
-  const result = normalizeRawNewsDocument(null);
+  const result = validateRawNewsDocument(null);
 
-  assert.equal(result.status, NORMALIZATION_STATUS.REJECTED);
+  assert.equal(result.valid, false);
 });
 
-test("Rejeita notícia sem título", () => {
-  const rawNews = createRawNews({
+test("Rejeita documento raw_news sem newsId", () => {
+  const result = validateRawNewsDocument({
+    ...createRawNews(),
+    newsId: ""
+  });
+
+  assert.equal(result.valid, false);
+});
+
+test("Rejeita documento raw_news sem sourceId", () => {
+  const result = validateRawNewsDocument({
+    ...createRawNews(),
+    sourceId: ""
+  });
+
+  assert.equal(result.valid, false);
+});
+
+test("Rejeita documento raw_news sem rawHash", () => {
+  const result = validateRawNewsDocument({
+    ...createRawNews(),
+    rawHash: ""
+  });
+
+  assert.equal(result.valid, false);
+});
+
+test("Rejeita documento raw_news sem título", () => {
+  const result = validateRawNewsDocument({
+    ...createRawNews(),
     raw: {
-      title: " ",
-      summary: "Resumo de teste"
+      title: " "
     }
   });
 
-  const result = normalizeRawNewsDocument(rawNews);
-
-  assert.equal(result.status, NORMALIZATION_STATUS.REJECTED);
+  assert.equal(result.valid, false);
 });
 
-test("Normaliza espaços repetidos no título", () => {
-  const rawNews = createRawNews({
+test("Aceita raw_news sem campos opcionais", () => {
+  const result = validateRawNewsDocument({
+    newsId: "news_test_001",
+    sourceId: "source_test",
+    rawHash: "hash_test_001",
     raw: {
-      title: "  Acidente   em   rodovia  "
+      title: "Notícia de teste"
     }
   });
 
-  const result = normalizeRawNewsDocument(
-    rawNews,
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalized.title,
-    "Acidente em rodovia");
+  assert.equal(result.valid, true);
 });
 
-test("Normaliza espaços repetidos no resumo", () => {
-  const rawNews = createRawNews({
+test("Rejeita data de publicação inválida", () => {
+  const result = validateRawNewsDocument({
+    ...createRawNews(),
     raw: {
       title: "Notícia de teste",
-      summary: "  Bloqueio   parcial   na rodovia.  "
+      publishedAt: "data-invalida"
     }
   });
 
-  const result = normalizeRawNewsDocument(
-    rawNews,
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalized.summary,
-    "Bloqueio parcial na rodovia.");
+  assert.equal(result.valid, false);
 });
 
-test("Extrai palavras-chave sem duplicatas", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
+test("Aceita documento normalizado válido", () => {
+  const result = validateNormalizedNewsDocument(
+    createNormalizedNews()
   );
 
-  const keywords = result.document.normalized.keywords;
-
-  assert.ok(keywords.length > 0);
-  assert.equal(new Set(keywords).size, keywords.length);
+  assert.equal(result.valid, true);
 });
 
-test("Identifica evento do tipo acidente", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalized.eventType, "acidente");
-});
-
-test("Identifica evento do tipo greve", () => {
-  const rawNews = createRawNews({
-    raw: {
-      title: "Greve paralisa transporte na região",
-      summary: "Trabalhadores iniciaram paralisação."
-    }
+test("Rejeita documento normalizado sem newsId", () => {
+  const result = validateNormalizedNewsDocument({
+    ...createNormalizedNews(),
+    newsId: ""
   });
 
-  const result = normalizeRawNewsDocument(
-    rawNews,
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalized.eventType, "greve");
+  assert.equal(result.valid, false);
 });
 
-test("Identifica evento do tipo clima", () => {
-  const rawNews = createRawNews({
-    raw: {
-      title: "Temporal provoca alagamentos",
-      summary: "Chuva forte atinge a região."
-    }
+test("Rejeita versão incompatível do normalizador", () => {
+  const result = validateNormalizedNewsDocument({
+    ...createNormalizedNews(),
+    normalizerVersion: 999
   });
 
-  const result = normalizeRawNewsDocument(
-    rawNews,
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalized.eventType, "clima");
+  assert.equal(result.valid, false);
 });
 
-test("Retorna tipo nulo quando não identifica evento", () => {
-  const rawNews = createRawNews({
-    raw: {
-      title: "Empresa anuncia novo investimento",
-      summary: "Projeto prevê expansão das operações."
-    }
+test("Rejeita documento normalizado sem título", () => {
+  const document = createNormalizedNews();
+
+  document.normalized.title = "";
+
+  const result = validateNormalizedNewsDocument(document);
+
+  assert.equal(result.valid, false);
+});
+
+test("Rejeita keywords que não sejam lista", () => {
+  const document = createNormalizedNews();
+
+  document.normalized.keywords = "acidente";
+
+  const result = validateNormalizedNewsDocument(document);
+
+  assert.equal(result.valid, false);
+});
+
+test("Rejeita keywords com elementos vazios", () => {
+  const document = createNormalizedNews();
+
+  document.normalized.keywords = [
+    "acidente",
+    "",
+    "rodovia"
+  ];
+
+  const result = validateNormalizedNewsDocument(document);
+
+  assert.equal(result.valid, false);
+});
+
+test("Aceita resultado de normalização concluído", () => {
+  const result = validateNormalizationResult({
+    newsId: "news_test_001",
+    status: NORMALIZATION_STATUS.NORMALIZED,
+    document: createNormalizedNews()
   });
 
-  const result = normalizeRawNewsDocument(
-    rawNews,
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.document.normalized.eventType, null);
+  assert.equal(result.valid, true);
 });
 
-test("Não inventa localização", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
+test("Rejeita resultado com newsId diferente do documento", () => {
+  const result = validateNormalizationResult({
+    newsId: "news_diferente",
+    status: NORMALIZATION_STATUS.NORMALIZED,
+    document: createNormalizedNews()
+  });
 
-  assert.equal(result.document.normalized.locationText, null);
+  assert.equal(result.valid, false);
 });
 
-test("Preserva link e nome da fonte", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
+test("Aceita resultado rejeitado com motivo", () => {
+  const result = validateNormalizationResult({
+    newsId: "news_test_001",
+    status: NORMALIZATION_STATUS.REJECTED,
+    reason: "Documento inválido."
+  });
 
-  assert.equal(
-    result.document.normalized.link,
-    "https://example.com/noticia"
-  );
-
-  assert.equal(
-    result.document.normalized.sourceName,
-    "Fonte de teste"
-  );
+  assert.equal(result.valid, true);
 });
 
-test("Preserva a data original da publicação", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
+test("Rejeita resultado rejeitado sem motivo", () => {
+  const result = validateNormalizationResult({
+    newsId: "news_test_001",
+    status: NORMALIZATION_STATUS.REJECTED
+  });
 
-  assert.equal(
-    result.document.normalized.publishedAt,
-    "2026-12-30T12:00:00.000Z"
-  );
+  assert.equal(result.valid, false);
 });
 
-test("Rejeita data de normalização inválida", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: "data-invalida" }
-  );
+test("Rejeita status desconhecido", () => {
+  const result = validateNormalizationResult({
+    newsId: "news_test_001",
+    status: "unknown"
+  });
 
-  assert.equal(result.status, NORMALIZATION_STATUS.REJECTED);
+  assert.equal(result.valid, false);
 });
 
-test("Não modifica o documento raw_news original", () => {
-  const rawNews = createRawNews();
-  const original = JSON.stringify(rawNews);
+test("Rejeita resultado sem newsId", () => {
+  const result = validateNormalizationResult({
+    status: NORMALIZATION_STATUS.REJECTED,
+    reason: "Documento inválido."
+  });
 
-  normalizeRawNewsDocument(
-    rawNews,
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(JSON.stringify(rawNews), original);
-});
-
-test("Retorna motivo ao rejeitar documento inválido", () => {
-  const result = normalizeRawNewsDocument(null);
-
-  assert.equal(typeof result.reason, "string");
-  assert.ok(result.reason.length > 0);
-});
-
-test("Retorna resultado com newsId correspondente", () => {
-  const result = normalizeRawNewsDocument(
-    createRawNews(),
-    { normalizedAt: FIXED_DATE }
-  );
-
-  assert.equal(result.newsId, result.document.newsId);
+  assert.equal(result.valid, false);
 });
 
 process.stdout.write("\n====================================\n");
-process.stdout.write(`RESULTADO W2-2: ${passed + failed} testes\n`);
+process.stdout.write(`RESULTADO W2-1: ${passed + failed} testes\n`);
 process.stdout.write(`Aprovados: ${passed}\n`);
 process.stdout.write(`Falhas: ${failed}\n`);
 process.stdout.write("====================================\n");
