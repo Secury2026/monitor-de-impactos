@@ -1,3 +1,4 @@
+
 "use strict";
 
 const NORMALIZER_SCHEMA_VERSION = 1;
@@ -37,25 +38,17 @@ function validateRawNewsDocument(document) {
     };
   }
 
-const requiredFields = [
-  "newsId",
-  "sourceId",
-  "rawHash",
-  "normalizedAt"
-];
+  const requiredFields = [
+    "newsId",
+    "sourceId",
+    "rawHash"
+  ];
 
-for (const field of requiredFields) {
-  if (!isNonEmptyString(document[field])) {
-    errors.push(`Campo obrigatório inválido: ${field}`);
+  for (const field of requiredFields) {
+    if (!isNonEmptyString(document[field])) {
+      errors.push(`Campo obrigatório inválido: ${field}`);
+    }
   }
-}
-
-if (
-  !Number.isInteger(document.normalizerVersion) ||
-  document.normalizerVersion !== NORMALIZER_SCHEMA_VERSION
-) {
-  errors.push("Versão do normalizador incompatível.");
-}
 
   if (!document.raw || typeof document.raw !== "object" ||
       Array.isArray(document.raw)) {
@@ -102,7 +95,6 @@ function validateNormalizedNewsDocument(document) {
     "newsId",
     "sourceId",
     "rawHash",
-    "normalizerVersion",
     "normalizedAt"
   ];
 
@@ -112,12 +104,17 @@ function validateNormalizedNewsDocument(document) {
     }
   }
 
-  if (document.normalizerVersion !== NORMALIZER_SCHEMA_VERSION) {
+  if (
+    !Number.isInteger(document.normalizerVersion) ||
+    document.normalizerVersion !== NORMALIZER_SCHEMA_VERSION
+  ) {
     errors.push("Versão do normalizador incompatível.");
   }
 
-  if (!isValidDateString(document.normalizedAt) ||
-      !isNonEmptyString(document.normalizedAt)) {
+  if (
+    !isValidDateString(document.normalizedAt) ||
+    !isNonEmptyString(document.normalizedAt)
+  ) {
     errors.push("normalizedAt deve conter uma data válida.");
   }
 
