@@ -20,7 +20,7 @@ function createRawNews(overrides = {}) {
     rawHash: "hash_test_001",
     raw: {
       title: "Acidente causa congestionamento em rodovia",
-      summary: "Colisão provoca lentidão no trânsito da região.",
+      summary: "Informação operacional para teste.",
       link: "https://example.com/noticia",
       sourceName: "Fonte de teste",
       publishedAt: "2027-01-01T10:00:00.000Z"
