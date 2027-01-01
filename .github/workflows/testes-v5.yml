@@ -29,6 +29,9 @@ jobs:
           node --check scripts/v5/test_queue_contract.cjs
           node --check scripts/v5/test_queue_repository.cjs
 
+      - name: Testar normalizador W2-2
+        run: node scripts/v5/test_normalizer.cjs
+
       - name: Testar contratos W1-1A
         run: node scripts/v5/test_queue_contract.cjs
 
@@ -37,6 +40,3 @@ jobs:
 
       - name: Testar contrato de normalização W2-1
         run: node scripts/v5/test_normalizer_contract.cjs
-        
- - name: Testar normalizador W2-2
-  run: node scripts/v5/test_normalizer.cjs
