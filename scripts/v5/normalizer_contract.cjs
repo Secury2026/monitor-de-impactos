@@ -37,17 +37,25 @@ function validateRawNewsDocument(document) {
     };
   }
 
-  const requiredFields = [
-    "newsId",
-    "sourceId",
-    "rawHash"
-  ];
+const requiredFields = [
+  "newsId",
+  "sourceId",
+  "rawHash",
+  "normalizedAt"
+];
 
-  for (const field of requiredFields) {
-    if (!isNonEmptyString(document[field])) {
-      errors.push(`Campo obrigatório inválido: ${field}`);
-    }
+for (const field of requiredFields) {
+  if (!isNonEmptyString(document[field])) {
+    errors.push(`Campo obrigatório inválido: ${field}`);
   }
+}
+
+if (
+  !Number.isInteger(document.normalizerVersion) ||
+  document.normalizerVersion !== NORMALIZER_SCHEMA_VERSION
+) {
+  errors.push("Versão do normalizador incompatível.");
+}
 
   if (!document.raw || typeof document.raw !== "object" ||
       Array.isArray(document.raw)) {
