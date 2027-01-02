@@ -33,19 +33,27 @@ const EVENT_RULES = [
       "manifestacao", "protesto", "mobilizacao sindical"
     ]
   },
-  {
+   {
     type: "interdicao",
     terms: [
       "interdicao",
-      "interditada", "interditado",
-      "interditou",
+      "interditada", "interditado", "interditou",
+      "interditam", "interditaram",
       "bloqueio de via", "bloqueio de pista",
       "bloqueio de rodovia", "bloqueio de avenida",
       "bloqueio de rua",
+      "bloqueio na via", "bloqueio na pista",
+      "bloqueio na rodovia", "bloqueio na avenida",
+      "bloqueio na rua",
       "via bloqueada", "pista bloqueada",
       "rodovia bloqueada", "avenida bloqueada", "rua bloqueada",
       "via interditada", "pista interditada",
-      "rodovia interditada", "avenida interditada", "rua interditada"
+      "rodovia interditada", "avenida interditada", "rua interditada",
+      "bloqueiam rodovia", "bloqueiam via", "bloqueiam pista",
+      "bloqueiam avenida", "bloqueiam rua",
+      "bloquearam rodovia", "bloquearam via", "bloquearam pista",
+      "interditam rodovia", "interditam via", "interditam pista",
+      "interditaram rodovia", "interditaram via", "interditaram pista"
     ]
   },
   {
