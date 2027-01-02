@@ -475,14 +475,16 @@ function createQueueRepository(db, options = {}) {
         );
       }
 
-      const normalizedRef = db
-        .collection(NORMALIZED_COLLECTION)
-        .doc(item.newsId);
-
-      const normalizedSnapshot = await transaction.get(normalizedRef);
+      let normalizedCreated = false;
 
       if (normalizedResult.status === "normalized") {
         const document = normalizedResult.document;
+
+        const normalizedRef = db
+          .collection(NORMALIZED_COLLECTION)
+          .doc(item.newsId);
+
+        const normalizedSnapshot = await transaction.get(normalizedRef);
 
         if (normalizedSnapshot.exists) {
           const existing = normalizedSnapshot.data();
@@ -503,8 +505,11 @@ function createQueueRepository(db, options = {}) {
               "Conflito: versão do normalizador diferente da versão persistida."
             );
           }
+
+          normalizedCreated = false;
         } else {
           transaction.create(normalizedRef, document);
+          normalizedCreated = true;
         }
       }
 
@@ -534,7 +539,7 @@ function createQueueRepository(db, options = {}) {
       return {
         status: QUEUE_STATUS.COMPLETED,
         newsId: item.newsId,
-        normalizedCreated: !normalizedSnapshot.exists,
+        normalizedCreated,
         normalizationStatus: normalizedResult.status
       };
     });
