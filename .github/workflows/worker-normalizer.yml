@@ -1,0 +1,95 @@
+name: Worker de Normalização v5.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Quantidade máxima de notícias (1 ou 2)"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-normalizer-v5
+  cancel-in-progress: false
+
+jobs:
+  normalization:
+    name: Normalização controlada
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Instalar dependências
+        working-directory: scripts
+        run: npm install
+
+      - name: Validar configuração
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size }}
+        run: |
+          if [[ ! "$BATCH_SIZE" =~ ^[12]$ ]]; then
+            echo "Erro: lote deve ser 1 ou 2."
+            exit 1
+          fi
+
+          echo "Lote autorizado: $BATCH_SIZE notícia(s)."
+
+      - name: Criar credenciais Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "Erro: segredo FIREBASE_SERVICE_ACCOUNT não encontrado."
+            exit 1
+          fi
+
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > serviceAccount.json
+
+          node -e "
+            const fs = require('fs');
+            const credentials = JSON.parse(
+              fs.readFileSync('serviceAccount.json', 'utf8')
+            );
+            if (!credentials.project_id || !credentials.private_key) {
+              throw new Error('Credenciais Firebase incompletas.');
+            }
+            console.log('Credenciais Firebase válidas.');
+            console.log('Projeto Firebase:', credentials.project_id);
+          "
+
+      - name: Validar sintaxe do worker
+        run: |
+          node --check scripts/v5/worker_normalizer.cjs
+          node --check scripts/v5/queue_repository.cjs
+          node --check scripts/v5/queue_contract.cjs
+          node --check scripts/v5/normalizer.cjs
+          node --check scripts/v5/normalizer_contract.cjs
+
+      - name: Executar worker de normalização
+        working-directory: scripts
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ github.workspace }}/serviceAccount.json
+          NORMALIZATION_BATCH_SIZE: ${{ inputs.batch_size }}
+        run: |
+          node v5/worker_normalizer.cjs
+
+      - name: Remover credenciais
+        if: always()
+        run: |
+          rm -f serviceAccount.json
+          echo "Credenciais removidas."
