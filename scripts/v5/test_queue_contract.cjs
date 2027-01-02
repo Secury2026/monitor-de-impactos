@@ -151,7 +151,62 @@ const tests = [
       };
       assert.equal(validateDeadLetterItem(item).valid, true);
     }
+  }{
+  name: "validateNormalizationItem válido",
+  run: () => {
+    const item = {
+      schemaVersion: 1,
+      queueType: "normalization",
+      status: "pending",
+      attempts: 0,
+      maxAttempts: 5,
+      availableAt: now,
+      createdAt: now,
+      updatedAt: now,
+      newsId: "news_001",
+      rawNewsId: "news_001",
+      sourceId: "source_001",
+      rawHash: "hash_001"
+    };
+    assert.equal(validateNormalizationItem(item).valid, true);
   }
+},
+{
+  name: "validateNormalizationItem rejeita queueType errado",
+  run: () => {
+    const item = {
+      schemaVersion: 1,
+      queueType: "ingestion",
+      status: "pending",
+      attempts: 0,
+      maxAttempts: 5,
+      availableAt: now,
+      createdAt: now,
+      updatedAt: now,
+      newsId: "news_001",
+      rawNewsId: "news_001",
+      sourceId: "source_001",
+      rawHash: "hash_001"
+    };
+    assert.equal(validateNormalizationItem(item).valid, false);
+  }
+},
+{
+  name: "validateNormalizationItem rejeita campos faltando",
+  run: () => {
+    const item = {
+      schemaVersion: 1,
+      queueType: "normalization",
+      status: "pending",
+      attempts: 0,
+      maxAttempts: 5,
+      availableAt: now,
+      createdAt: now,
+      updatedAt: now
+    };
+    assert.equal(validateNormalizationItem(item).valid, false);
+  }
+}
 ];
 
 let passed = 0;
