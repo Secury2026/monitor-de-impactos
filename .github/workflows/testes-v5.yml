@@ -24,11 +24,17 @@ jobs:
           node --check scripts/v5/queue_contract.cjs
           node --check scripts/v5/queue_repository.cjs
           node --check scripts/v5/worker_ingestion.cjs
+          node --check scripts/v5/worker_normalizer.cjs
           node --check scripts/v5/normalizer_contract.cjs
+          node --check scripts/v5/normalizer.cjs
+          node --check scripts/v5/normalization_repository.cjs
           node --check scripts/v5/test_normalizer_contract.cjs
+          node --check scripts/v5/test_normalizer.cjs
+          node --check scripts/v5/test_normalization_repository.cjs
           node --check scripts/v5/test_queue_contract.cjs
           node --check scripts/v5/test_queue_repository.cjs
-          
+          node --check scripts/v5/test_worker_normalizer.cjs
+
       - name: Testar persistência de normalização W2-3
         run: node scripts/v5/test_normalization_repository.cjs
 
@@ -43,3 +49,6 @@ jobs:
 
       - name: Testar contrato de normalização W2-1
         run: node scripts/v5/test_normalizer_contract.cjs
+
+      - name: Testar worker de normalização W2-4
+        run: node scripts/v5/test_worker_normalizer.cjs
