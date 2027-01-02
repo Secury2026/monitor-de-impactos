@@ -19,6 +19,10 @@ jobs:
         with:
           node-version: 20
 
+      - name: Instalar dependências
+        working-directory: scripts
+        run: npm install
+
       - name: Validar sintaxe
         run: |
           node --check scripts/v5/queue_contract.cjs
