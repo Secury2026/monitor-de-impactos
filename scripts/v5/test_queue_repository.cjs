@@ -676,76 +676,62 @@ async function run() {
       () => repository.claimNext("ingestion", "worker-01", 500),
       /leaseMs/
     );
-      await test("completeWithRaw enfileira em normalization_queue", async () => {
-    // Este teste verifica que completeWithRaw cria item em normalization_queue
-    // Adaptar ao fakeFirestore existente do seu test file
-    const { createQueueRepository } = require("./queue_repository.cjs");
-    const { QUEUE_COLLECTIONS } = require("./queue_contract.cjs");
+  });
+  
+    await check("completeWithRaw enfileira em normalization_queue", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
 
-    const fake = createFakeFirestore();
-    const repository = createQueueRepository(fake.db, {
-      now: () => new Date("2027-01-01T12:00:00.000Z")
-    });
+    await repository.enqueue(
+      "ingestion",
+      ingestionItem({ queueId: "raw-norm-001" })
+    );
 
-    const ingestionQueueId = await repository.enqueue("ingestion", {
-      newsId: "news-1",
-      sourceId: "source-1",
-      sourceItemKey: "src-key-1",
-      rawHash: "hash-1",
-      raw: { title: "T", link: "https://x.com/1" }
-    });
-
-    const claimed = await repository.claimNext("ingestion", "w1", 60000);
-    assert.ok(claimed);
-    assert.strictEqual(claimed.id, ingestionQueueId);
+    const claimed = await repository.claimNext("ingestion", "worker-01");
 
     const completion = await repository.completeWithRaw(
       "ingestion",
       claimed.id,
-      "w1",
+      "worker-01",
       claimed.leaseToken
     );
 
-    assert.strictEqual(completion.status, "completed");
+    assert.equal(completion.status, "completed");
     assert.ok(completion.normalizationQueueId);
 
-    const normItem = fake.getDoc(
-      QUEUE_COLLECTIONS.NORMALIZATION,
-      completion.normalizationQueueId
+    const normItem = db.data.get(
+      `normalization_queue/${completion.normalizationQueueId}`
     );
+
     assert.ok(normItem, "Item de normalization_queue foi criado");
-    assert.strictEqual(normItem.queueType, "normalization");
-    assert.strictEqual(normItem.newsId, "news-1");
-    assert.strictEqual(normItem.rawHash, "hash-1");
-    assert.strictEqual(normItem.status, "pending");
+    assert.equal(normItem.queueType, "normalization");
+    assert.equal(normItem.newsId, "news-001");
+    assert.equal(normItem.rawHash, "hash-001");
+    assert.equal(normItem.status, "pending");
   });
 
-  await test("completeWithNormalized grava em normalized_news e completa fila", async () => {
-    const { createQueueRepository } = require("./queue_repository.cjs");
-    const fake = createFakeFirestore();
-    const repository = createQueueRepository(fake.db, {
-      now: () => new Date("2027-01-01T12:00:00.000Z")
+  await check("completeWithNormalized grava em normalized_news e completa fila", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
+
+    await repository.enqueue("normalization", {
+      newsId: "news-002",
+      rawNewsId: "news-002",
+      sourceId: "source-002",
+      rawHash: "hash-002"
     });
 
-    // Prepara fila de normalização diretamente
-    const normQueueId = await repository.enqueue("normalization", {
-      newsId: "news-2",
-      rawNewsId: "news-2",
-      sourceId: "source-2",
-      rawHash: "hash-2"
-    });
-
-    const claimed = await repository.claimNext("normalization", "w2", 60000);
+    const claimed = await repository.claimNext("normalization", "worker-01");
     assert.ok(claimed);
-    assert.strictEqual(claimed.id, normQueueId);
+    assert.equal(claimed.queueType, "normalization");
 
     const normalizedResult = {
-      newsId: "news-2",
+      newsId: "news-002",
       status: "normalized",
       document: {
-        newsId: "news-2",
-        sourceId: "source-2",
-        rawHash: "hash-2",
+        newsId: "news-002",
+        sourceId: "source-002",
+        rawHash: "hash-002",
         normalizerVersion: 1,
         normalizedAt: "2027-01-01T12:00:00.000Z",
         normalized: {
@@ -764,25 +750,24 @@ async function run() {
     const completion = await repository.completeWithNormalized(
       "normalization",
       claimed.id,
-      "w2",
+      "worker-01",
       claimed.leaseToken,
       normalizedResult
     );
 
-    assert.strictEqual(completion.status, "completed");
-    assert.strictEqual(completion.normalizedCreated, true);
-    assert.strictEqual(completion.normalizationStatus, "normalized");
+    assert.equal(completion.status, "completed");
+    assert.equal(completion.normalizedCreated, true);
+    assert.equal(completion.normalizationStatus, "normalized");
 
-    const savedDoc = fake.getDoc("normalized_news", "news-2");
+    const savedDoc = db.data.get("normalized_news/news-002");
     assert.ok(savedDoc, "Documento em normalized_news foi criado");
-    assert.strictEqual(savedDoc.newsId, "news-2");
-    assert.strictEqual(savedDoc.normalized.title, "Título normalizado");
+    assert.equal(savedDoc.newsId, "news-002");
+    assert.equal(savedDoc.normalized.title, "Título normalizado");
   });
 
-  await test("completeWithNormalized rejeita queueType errado", async () => {
-    const { createQueueRepository } = require("./queue_repository.cjs");
-    const fake = createFakeFirestore();
-    const repository = createQueueRepository(fake.db);
+  await check("completeWithNormalized rejeita queueType errado", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
 
     const fakeResult = {
       newsId: "news-x",
@@ -794,7 +779,7 @@ async function run() {
       () => repository.completeWithNormalized(
         "ingestion",
         "fake-id",
-        "w",
+        "worker-01",
         "lease",
         fakeResult
       ),
@@ -802,40 +787,38 @@ async function run() {
     );
   });
 
-  await test("claimNext funciona para normalization", async () => {
-    const { createQueueRepository } = require("./queue_repository.cjs");
-    const fake = createFakeFirestore();
-    const repository = createQueueRepository(fake.db);
+  await check("claimNext funciona para normalization", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
 
     await repository.enqueue("normalization", {
-      newsId: "news-3",
-      rawNewsId: "news-3",
-      sourceId: "source-3",
-      rawHash: "hash-3"
+      newsId: "news-003",
+      rawNewsId: "news-003",
+      sourceId: "source-003",
+      rawHash: "hash-003"
     });
 
-    const claimed = await repository.claimNext("normalization", "w3", 60000);
+    const claimed = await repository.claimNext("normalization", "worker-01");
     assert.ok(claimed);
-    assert.strictEqual(claimed.queueType, "normalization");
-    assert.strictEqual(claimed.newsId, "news-3");
+    assert.equal(claimed.queueType, "normalization");
+    assert.equal(claimed.newsId, "news-003");
   });
 
-  await test("completeWithNormalized com status rejected não grava em normalized_news", async () => {
-    const { createQueueRepository } = require("./queue_repository.cjs");
-    const fake = createFakeFirestore();
-    const repository = createQueueRepository(fake.db);
+  await check("completeWithNormalized com status rejected não grava em normalized_news", async () => {
+    const db = new FakeFirestore();
+    const repository = createQueueRepository(db);
 
-    const normQueueId = await repository.enqueue("normalization", {
-      newsId: "news-4",
-      rawNewsId: "news-4",
-      sourceId: "source-4",
-      rawHash: "hash-4"
+    await repository.enqueue("normalization", {
+      newsId: "news-004",
+      rawNewsId: "news-004",
+      sourceId: "source-004",
+      rawHash: "hash-004"
     });
 
-    const claimed = await repository.claimNext("normalization", "w4", 60000);
+    const claimed = await repository.claimNext("normalization", "worker-01");
 
     const rejectedResult = {
-      newsId: "news-4",
+      newsId: "news-004",
       status: "rejected",
       reason: "raw_news inválido"
     };
@@ -843,18 +826,17 @@ async function run() {
     const completion = await repository.completeWithNormalized(
       "normalization",
       claimed.id,
-      "w4",
+      "worker-01",
       claimed.leaseToken,
       rejectedResult
     );
 
-    assert.strictEqual(completion.status, "completed");
-    assert.strictEqual(completion.normalizedCreated, false);
-    assert.strictEqual(completion.normalizationStatus, "rejected");
+    assert.equal(completion.status, "completed");
+    assert.equal(completion.normalizedCreated, false);
+    assert.equal(completion.normalizationStatus, "rejected");
 
-    // normalized_news NÃO deve ter o documento
-    const savedDoc = fake.getDoc("normalized_news", "news-4");
-    assert.strictEqual(savedDoc, null, "Documento rejected não deve ser gravado");
+    const savedDoc = db.data.get("normalized_news/news-004");
+    assert.equal(savedDoc, undefined, "Documento rejected não deve ser gravado");
   });
 
   console.log("\n====================================");
