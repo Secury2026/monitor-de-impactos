@@ -5,6 +5,7 @@ const {
   QUEUE_SCHEMA_VERSION,
   QUEUE_STATUS,
   validateIngestionItem,
+   validateNormalizationItem,
   validateClassificationItem,
   validateDeadLetterItem
 } = require("./queue_contract.cjs");
