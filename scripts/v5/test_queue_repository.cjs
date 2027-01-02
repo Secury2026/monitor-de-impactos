@@ -676,6 +676,185 @@ async function run() {
       () => repository.claimNext("ingestion", "worker-01", 500),
       /leaseMs/
     );
+      await test("completeWithRaw enfileira em normalization_queue", async () => {
+    // Este teste verifica que completeWithRaw cria item em normalization_queue
+    // Adaptar ao fakeFirestore existente do seu test file
+    const { createQueueRepository } = require("./queue_repository.cjs");
+    const { QUEUE_COLLECTIONS } = require("./queue_contract.cjs");
+
+    const fake = createFakeFirestore();
+    const repository = createQueueRepository(fake.db, {
+      now: () => new Date("2027-01-01T12:00:00.000Z")
+    });
+
+    const ingestionQueueId = await repository.enqueue("ingestion", {
+      newsId: "news-1",
+      sourceId: "source-1",
+      sourceItemKey: "src-key-1",
+      rawHash: "hash-1",
+      raw: { title: "T", link: "https://x.com/1" }
+    });
+
+    const claimed = await repository.claimNext("ingestion", "w1", 60000);
+    assert.ok(claimed);
+    assert.strictEqual(claimed.id, ingestionQueueId);
+
+    const completion = await repository.completeWithRaw(
+      "ingestion",
+      claimed.id,
+      "w1",
+      claimed.leaseToken
+    );
+
+    assert.strictEqual(completion.status, "completed");
+    assert.ok(completion.normalizationQueueId);
+
+    const normItem = fake.getDoc(
+      QUEUE_COLLECTIONS.NORMALIZATION,
+      completion.normalizationQueueId
+    );
+    assert.ok(normItem, "Item de normalization_queue foi criado");
+    assert.strictEqual(normItem.queueType, "normalization");
+    assert.strictEqual(normItem.newsId, "news-1");
+    assert.strictEqual(normItem.rawHash, "hash-1");
+    assert.strictEqual(normItem.status, "pending");
+  });
+
+  await test("completeWithNormalized grava em normalized_news e completa fila", async () => {
+    const { createQueueRepository } = require("./queue_repository.cjs");
+    const fake = createFakeFirestore();
+    const repository = createQueueRepository(fake.db, {
+      now: () => new Date("2027-01-01T12:00:00.000Z")
+    });
+
+    // Prepara fila de normalização diretamente
+    const normQueueId = await repository.enqueue("normalization", {
+      newsId: "news-2",
+      rawNewsId: "news-2",
+      sourceId: "source-2",
+      rawHash: "hash-2"
+    });
+
+    const claimed = await repository.claimNext("normalization", "w2", 60000);
+    assert.ok(claimed);
+    assert.strictEqual(claimed.id, normQueueId);
+
+    const normalizedResult = {
+      newsId: "news-2",
+      status: "normalized",
+      document: {
+        newsId: "news-2",
+        sourceId: "source-2",
+        rawHash: "hash-2",
+        normalizerVersion: 1,
+        normalizedAt: "2027-01-01T12:00:00.000Z",
+        normalized: {
+          title: "Título normalizado",
+          summary: null,
+          locationText: null,
+          eventType: "clima",
+          keywords: ["clima"],
+          link: "https://x.com/2",
+          sourceName: "Fonte",
+          publishedAt: null
+        }
+      }
+    };
+
+    const completion = await repository.completeWithNormalized(
+      "normalization",
+      claimed.id,
+      "w2",
+      claimed.leaseToken,
+      normalizedResult
+    );
+
+    assert.strictEqual(completion.status, "completed");
+    assert.strictEqual(completion.normalizedCreated, true);
+    assert.strictEqual(completion.normalizationStatus, "normalized");
+
+    const savedDoc = fake.getDoc("normalized_news", "news-2");
+    assert.ok(savedDoc, "Documento em normalized_news foi criado");
+    assert.strictEqual(savedDoc.newsId, "news-2");
+    assert.strictEqual(savedDoc.normalized.title, "Título normalizado");
+  });
+
+  await test("completeWithNormalized rejeita queueType errado", async () => {
+    const { createQueueRepository } = require("./queue_repository.cjs");
+    const fake = createFakeFirestore();
+    const repository = createQueueRepository(fake.db);
+
+    const fakeResult = {
+      newsId: "news-x",
+      status: "normalized",
+      document: { newsId: "news-x" }
+    };
+
+    await assert.rejects(
+      () => repository.completeWithNormalized(
+        "ingestion",
+        "fake-id",
+        "w",
+        "lease",
+        fakeResult
+      ),
+      /aceita somente normalization/
+    );
+  });
+
+  await test("claimNext funciona para normalization", async () => {
+    const { createQueueRepository } = require("./queue_repository.cjs");
+    const fake = createFakeFirestore();
+    const repository = createQueueRepository(fake.db);
+
+    await repository.enqueue("normalization", {
+      newsId: "news-3",
+      rawNewsId: "news-3",
+      sourceId: "source-3",
+      rawHash: "hash-3"
+    });
+
+    const claimed = await repository.claimNext("normalization", "w3", 60000);
+    assert.ok(claimed);
+    assert.strictEqual(claimed.queueType, "normalization");
+    assert.strictEqual(claimed.newsId, "news-3");
+  });
+
+  await test("completeWithNormalized com status rejected não grava em normalized_news", async () => {
+    const { createQueueRepository } = require("./queue_repository.cjs");
+    const fake = createFakeFirestore();
+    const repository = createQueueRepository(fake.db);
+
+    const normQueueId = await repository.enqueue("normalization", {
+      newsId: "news-4",
+      rawNewsId: "news-4",
+      sourceId: "source-4",
+      rawHash: "hash-4"
+    });
+
+    const claimed = await repository.claimNext("normalization", "w4", 60000);
+
+    const rejectedResult = {
+      newsId: "news-4",
+      status: "rejected",
+      reason: "raw_news inválido"
+    };
+
+    const completion = await repository.completeWithNormalized(
+      "normalization",
+      claimed.id,
+      "w4",
+      claimed.leaseToken,
+      rejectedResult
+    );
+
+    assert.strictEqual(completion.status, "completed");
+    assert.strictEqual(completion.normalizedCreated, false);
+    assert.strictEqual(completion.normalizationStatus, "rejected");
+
+    // normalized_news NÃO deve ter o documento
+    const savedDoc = fake.getDoc("normalized_news", "news-4");
+    assert.strictEqual(savedDoc, null, "Documento rejected não deve ser gravado");
   });
 
   console.log("\n====================================");
