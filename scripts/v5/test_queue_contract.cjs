@@ -151,7 +151,8 @@ const tests = [
       };
       assert.equal(validateDeadLetterItem(item).valid, true);
     }
-  }{
+  },
+  {
   name: "validateNormalizationItem válido",
   run: () => {
     const item = {
