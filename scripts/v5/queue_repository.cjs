@@ -1,4 +1,3 @@
-
 const { randomUUID } = require("node:crypto");
 
 const {
@@ -6,15 +5,23 @@ const {
   QUEUE_STATUS,
   QUEUE_COLLECTIONS,
   validateIngestionItem,
+  validateNormalizationItem,
   validateClassificationItem,
   validateDeadLetterItem
 } = require("./queue_contract.cjs");
 
+const {
+  validateNormalizationResult
+} = require("./normalizer_contract.cjs");
+
 const COLLECTIONS = Object.freeze({
   ingestion: QUEUE_COLLECTIONS.INGESTION,
+  normalization: QUEUE_COLLECTIONS.NORMALIZATION,
   classification: QUEUE_COLLECTIONS.CLASSIFICATION,
   deadLetter: QUEUE_COLLECTIONS.DEAD_LETTER
 });
+
+const NORMALIZED_COLLECTION = "normalized_news";
 
 function getCollectionName(queueType) {
   const name = COLLECTIONS[queueType];
@@ -37,9 +44,15 @@ function toISO(value) {
 }
 
 function validateItem(queueType, item) {
-  const validator = queueType === "ingestion"
-    ? validateIngestionItem
-    : validateClassificationItem;
+  let validator;
+
+  if (queueType === "ingestion") {
+    validator = validateIngestionItem;
+  } else if (queueType === "normalization") {
+    validator = validateNormalizationItem;
+  } else {
+    validator = validateClassificationItem;
+  }
 
   const result = validator(item);
 
@@ -59,7 +72,7 @@ function assertLease(item, workerId, leaseToken, currentTime = new Date()) {
     throw new Error("Lease inválido ou processamento não pertence ao worker.");
   }
 
-if (Date.parse(item.leaseExpiresAt) <= currentTime.getTime()) {
+  if (Date.parse(item.leaseExpiresAt) <= currentTime.getTime()) {
     throw new Error("Lease expirado.");
   }
 }
@@ -204,7 +217,6 @@ function createQueueRepository(db, options = {}) {
       throw new Error("leaseMs precisa ser um inteiro de pelo menos 1000.");
     }
 
-    // Recupera no máximo um lease expirado por chamada.
     await recoverExpired(queueType);
 
     const now = nowISO();
@@ -270,109 +282,263 @@ function createQueueRepository(db, options = {}) {
     });
   }
 
-  
-async function completeWithRaw(
-  queueType,
-  itemId,
-  workerId,
-  leaseToken
-) {
-  if (queueType !== "ingestion") {
-    throw new Error(
-      "completeWithRaw aceita somente ingestion."
-    );
-  }
-
-  const collectionName = getCollectionName(queueType);
-  const queueRef = db.collection(collectionName).doc(itemId);
-
-  return db.runTransaction(async transaction => {
-    const snapshot = await transaction.get(queueRef);
-
-    if (!snapshot.exists) {
-      throw new Error("Item da fila não encontrado.");
-    }
-
-    const item = snapshot.data();
-
-    assertLease(
-      item,
-      workerId,
-      leaseToken,
-      nowProvider()
-    );
-
-    const validation = validateIngestionItem(item);
-
-    if (!validation.valid) {
+  async function completeWithRaw(
+    queueType,
+    itemId,
+    workerId,
+    leaseToken
+  ) {
+    if (queueType !== "ingestion") {
       throw new Error(
-        `Ingestão inválida: ${validation.errors.join(" | ")}`
+        "completeWithRaw aceita somente ingestion."
       );
     }
 
-    const rawRef = db
-      .collection("raw_news")
-      .doc(item.newsId);
+    const collectionName = getCollectionName(queueType);
+    const queueRef = db.collection(collectionName).doc(itemId);
 
-    const rawSnapshot = await transaction.get(rawRef);
+    return db.runTransaction(async transaction => {
+      const snapshot = await transaction.get(queueRef);
 
-    const rawDocument = {
-      newsId: item.newsId,
-      sourceId: item.sourceId,
-      sourceItemKey: item.sourceItemKey,
-      rawHash: item.rawHash,
-      raw: item.raw,
-      ingestionQueueId: item.queueId,
-      schemaVersion: item.schemaVersion,
-      ingestedAt: nowISO()
-    };
+      if (!snapshot.exists) {
+        throw new Error("Item da fila não encontrado.");
+      }
 
-    if (rawSnapshot.exists) {
-      const existing = rawSnapshot.data();
+      const item = snapshot.data();
 
-      if (
-        existing.newsId !== item.newsId ||
-        existing.rawHash !== item.rawHash
-      ) {
+      assertLease(
+        item,
+        workerId,
+        leaseToken,
+        nowProvider()
+      );
+
+      const validation = validateIngestionItem(item);
+
+      if (!validation.valid) {
         throw new Error(
-          "Conflito: raw_news já possui uma versão diferente desta notícia."
+          `Ingestão inválida: ${validation.errors.join(" | ")}`
         );
       }
-    } else {
-      transaction.create(rawRef, rawDocument);
+
+      const rawRef = db
+        .collection("raw_news")
+        .doc(item.newsId);
+
+      const rawSnapshot = await transaction.get(rawRef);
+
+      const rawDocument = {
+        newsId: item.newsId,
+        sourceId: item.sourceId,
+        sourceItemKey: item.sourceItemKey,
+        rawHash: item.rawHash,
+        raw: item.raw,
+        ingestionQueueId: item.queueId,
+        schemaVersion: item.schemaVersion,
+        ingestedAt: nowISO()
+      };
+
+      if (rawSnapshot.exists) {
+        const existing = rawSnapshot.data();
+
+        if (
+          existing.newsId !== item.newsId ||
+          existing.rawHash !== item.rawHash
+        ) {
+          throw new Error(
+            "Conflito: raw_news já possui uma versão diferente desta notícia."
+          );
+        }
+      } else {
+        transaction.create(rawRef, rawDocument);
+      }
+
+      // Enfileira em normalization_queue na mesma transação
+      const normalizationQueueId = randomUUID();
+      const normalizationRef = db
+        .collection(COLLECTIONS.normalization)
+        .doc(normalizationQueueId);
+
+      const nowForNormalization = nowISO();
+      const normalizationItem = {
+        schemaVersion: QUEUE_SCHEMA_VERSION,
+        queueId: normalizationQueueId,
+        queueType: "normalization",
+        status: QUEUE_STATUS.PENDING,
+        newsId: item.newsId,
+        rawNewsId: item.newsId,
+        sourceId: item.sourceId,
+        rawHash: item.rawHash,
+        attempts: 0,
+        maxAttempts: 5,
+        availableAt: nowForNormalization,
+        createdAt: nowForNormalization,
+        updatedAt: nowForNormalization,
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null
+      };
+
+      const normValidation = validateNormalizationItem(normalizationItem);
+
+      if (!normValidation.valid) {
+        throw new Error(
+          `Item de normalização inválido: ${normValidation.errors.join(" | ")}`
+        );
+      }
+
+      transaction.create(normalizationRef, normalizationItem);
+
+      const completedAt = nowISO();
+
+      const updated = {
+        ...item,
+        status: QUEUE_STATUS.COMPLETED,
+        completedAt,
+        updatedAt: completedAt,
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null
+      };
+
+      validateItem(queueType, updated);
+
+      transaction.update(queueRef, {
+        status: QUEUE_STATUS.COMPLETED,
+        completedAt,
+        updatedAt: completedAt,
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null
+      });
+
+      return {
+        status: QUEUE_STATUS.COMPLETED,
+        newsId: item.newsId,
+        rawCreated: !rawSnapshot.exists,
+        normalizationQueueId
+      };
+    });
+  }
+
+  async function completeWithNormalized(
+    queueType,
+    itemId,
+    workerId,
+    leaseToken,
+    normalizedResult
+  ) {
+    if (queueType !== "normalization") {
+      throw new Error(
+        "completeWithNormalized aceita somente normalization."
+      );
     }
 
-    const completedAt = nowISO();
+    const collectionName = getCollectionName(queueType);
+    const queueRef = db.collection(collectionName).doc(itemId);
 
-    const updated = {
-      ...item,
-      status: QUEUE_STATUS.COMPLETED,
-      completedAt,
-      updatedAt: completedAt,
-      leaseOwner: null,
-      leaseToken: null,
-      leaseExpiresAt: null
-    };
+    return db.runTransaction(async transaction => {
+      const snapshot = await transaction.get(queueRef);
 
-    validateItem(queueType, updated);
+      if (!snapshot.exists) {
+        throw new Error("Item da fila não encontrado.");
+      }
 
-    transaction.update(queueRef, {
-      status: QUEUE_STATUS.COMPLETED,
-      completedAt,
-      updatedAt: completedAt,
-      leaseOwner: null,
-      leaseToken: null,
-      leaseExpiresAt: null
+      const item = snapshot.data();
+
+      assertLease(
+        item,
+        workerId,
+        leaseToken,
+        nowProvider()
+      );
+
+      const validation = validateNormalizationItem(item);
+
+      if (!validation.valid) {
+        throw new Error(
+          `Normalização inválida: ${validation.errors.join(" | ")}`
+        );
+      }
+
+      const resultValidation = validateNormalizationResult(normalizedResult);
+
+      if (!resultValidation.valid) {
+        throw new Error(
+          `Resultado de normalização inválido: ${resultValidation.errors.join(" | ")}`
+        );
+      }
+
+      if (normalizedResult.newsId !== item.newsId) {
+        throw new Error(
+          "newsId do resultado não corresponde ao item da fila."
+        );
+      }
+
+      const normalizedRef = db
+        .collection(NORMALIZED_COLLECTION)
+        .doc(item.newsId);
+
+      const normalizedSnapshot = await transaction.get(normalizedRef);
+
+      if (normalizedResult.status === "normalized") {
+        const document = normalizedResult.document;
+
+        if (normalizedSnapshot.exists) {
+          const existing = normalizedSnapshot.data();
+
+          if (
+            existing.newsId !== document.newsId ||
+            existing.rawHash !== document.rawHash
+          ) {
+            throw new Error(
+              "Conflito: já existe um documento normalizado com outro rawHash."
+            );
+          }
+
+          if (
+            existing.normalizerVersion !== document.normalizerVersion
+          ) {
+            throw new Error(
+              "Conflito: versão do normalizador diferente da versão persistida."
+            );
+          }
+        } else {
+          transaction.create(normalizedRef, document);
+        }
+      }
+
+      const completedAt = nowISO();
+
+      const updated = {
+        ...item,
+        status: QUEUE_STATUS.COMPLETED,
+        completedAt,
+        updatedAt: completedAt,
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null
+      };
+
+      validateItem(queueType, updated);
+
+      transaction.update(queueRef, {
+        status: QUEUE_STATUS.COMPLETED,
+        completedAt,
+        updatedAt: completedAt,
+        leaseOwner: null,
+        leaseToken: null,
+        leaseExpiresAt: null
+      });
+
+      return {
+        status: QUEUE_STATUS.COMPLETED,
+        newsId: item.newsId,
+        normalizedCreated: !normalizedSnapshot.exists,
+        normalizationStatus: normalizedResult.status
+      };
     });
-
-    return {
-      status: QUEUE_STATUS.COMPLETED,
-      newsId: item.newsId,
-      rawCreated: !rawSnapshot.exists
-    };
-  });
-}
-
+  }
 
   async function complete(queueType, itemId, workerId, leaseToken) {
     const collectionName = getCollectionName(queueType);
@@ -386,7 +552,7 @@ async function completeWithRaw(
       }
 
       const item = snapshot.data();
-     assertLease(item, workerId, leaseToken, nowProvider());
+      assertLease(item, workerId, leaseToken, nowProvider());
 
       const updated = {
         ...item,
@@ -505,13 +671,14 @@ async function completeWithRaw(
   }
 
   return Object.freeze({
-  enqueue,
-  claimNext,
-  complete,
-  completeWithRaw,
-  fail,
-  recoverExpired
-});
+    enqueue,
+    claimNext,
+    complete,
+    completeWithRaw,
+    completeWithNormalized,
+    fail,
+    recoverExpired
+  });
 }
 
 module.exports = {
