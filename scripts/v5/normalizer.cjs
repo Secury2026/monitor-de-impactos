@@ -1,4 +1,3 @@
-
 "use strict";
 
 const {
@@ -37,8 +36,16 @@ const EVENT_RULES = [
   {
     type: "interdicao",
     terms: [
-      "interdicao", "interditada", "interditado",
-      "bloqueio", "bloqueada", "bloqueado"
+      "interdicao",
+      "interditada", "interditado",
+      "interditou",
+      "bloqueio de via", "bloqueio de pista",
+      "bloqueio de rodovia", "bloqueio de avenida",
+      "bloqueio de rua",
+      "via bloqueada", "pista bloqueada",
+      "rodovia bloqueada", "avenida bloqueada", "rua bloqueada",
+      "via interditada", "pista interditada",
+      "rodovia interditada", "avenida interditada", "rua interditada"
     ]
   },
   {
@@ -46,7 +53,10 @@ const EVENT_RULES = [
     terms: [
       "chuva", "tempestade", "temporal", "enchente",
       "alagamento", "inundacao", "deslizamento",
-      "vendaval", "granizo", "estiagem", "seca"
+      "vendaval", "granizo", "estiagem", "seca",
+      "calor extremo", "onda de calor", "onda de frio",
+      "frio extremo", "temperatura recorde",
+      "maior temperatura"
     ]
   },
   {
@@ -96,12 +106,34 @@ function normalizeTitle(value) {
   return normalizeWhitespace(value);
 }
 
+// Correção 1: limpeza de ruído antes de normalizar o summary
+function limparRuido(summary) {
+  if (typeof summary !== "string") {
+    return summary;
+  }
+
+  return summary
+    // Remove "LEIA TAMBÉM" e tudo depois (links de notícias relacionadas)
+    .replace(/\bLEIA TAMB[EÉ]M\b[\s\S]*$/i, "")
+    // Remove "GloboPop: ..." até o fim da frase
+    .replace(/GloboPop[^.]*\.?/gi, "")
+    // Remove chamadas comuns
+    .replace(/clique para ver[^.]*\.?/gi, "")
+    .replace(/veja outras medidas[^.]*\.?/gi, "")
+    .replace(/veja o v[ií]deo[^.]*\.?/gi, "")
+    .replace(/veja tamb[eé]m[^.]*\.?/gi, "")
+    // Limpa múltiplos espaços
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function normalizeSummary(value) {
   if (typeof value !== "string") {
     return null;
   }
 
-  const normalized = normalizeWhitespace(value);
+  const cleaned = limparRuido(value);
+  const normalized = normalizeWhitespace(cleaned);
 
   return normalized.length > 0 ? normalized : null;
 }
@@ -131,22 +163,37 @@ function extractKeywords(title, summary) {
   return uniqueWords;
 }
 
+// Correção 2: detectEventType por score (título 2×)
 function detectEventType(title, summary) {
-  const text = normalizeForMatching(
-    `${title} ${summary || ""}`
-  );
+  const titleText = normalizeForMatching(title || "");
+  const summaryText = normalizeForMatching(summary || "");
+
+  let bestType = null;
+  let bestScore = 0;
 
   for (const rule of EVENT_RULES) {
-    const found = rule.terms.some(term => {
-      return text.includes(term);
-    });
+    let titleScore = 0;
+    let summaryScore = 0;
 
-    if (found) {
-      return rule.type;
+    for (const term of rule.terms) {
+      if (titleText.includes(term)) {
+        titleScore++;
+      }
+      if (summaryText.includes(term)) {
+        summaryScore++;
+      }
+    }
+
+    // Título vale 2× (sinal mais forte do tema)
+    const totalScore = titleScore * 2 + summaryScore;
+
+    if (totalScore > bestScore) {
+      bestScore = totalScore;
+      bestType = rule.type;
     }
   }
 
-  return null;
+  return bestScore > 0 ? bestType : null;
 }
 
 function createRejectedResult(newsId, reason, errors = []) {
